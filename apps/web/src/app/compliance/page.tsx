@@ -182,11 +182,15 @@ export default function CompliancePage() {
         cleanverseMode?: string;
         chainBridge?: boolean;
         signer?: string;
+        block?: number;
+        indexer?: { enabled?: boolean; lastProcessedBlock?: number };
         contracts?: Record<string, string>;
       }
     | undefined;
   const mode = healthData?.cleanverseMode ?? '…';
   const bridge = healthData?.chainBridge;
+  const indexerOn = healthData?.indexer?.enabled;
+  const idxBlock = healthData?.indexer?.lastProcessedBlock;
 
   return (
     <div className="space-y-6">
@@ -207,7 +211,12 @@ export default function CompliancePage() {
           <Badge className={bridge ? 'bg-emerald-50 text-emerald-900' : 'bg-white'}>
             Chain bridge: {bridge ? 'ON' : 'off'}
           </Badge>
-          <Badge className="bg-white">Monad · feed 4s</Badge>
+          <Badge className={indexerOn ? 'bg-emerald-50 text-emerald-900' : 'bg-white'}>
+            Indexer: {indexerOn ? `ON · #${idxBlock ?? '…'}` : 'off'}
+          </Badge>
+          <Badge className="bg-white">
+            Tip block: {healthData?.block ?? '…'} · feed 4s
+          </Badge>
           <a
             href={MONAD_EXPLORER}
             target="_blank"
@@ -225,7 +234,8 @@ export default function CompliancePage() {
             <CardHeader>
               <CardTitle>Live Activity Feed</CardTitle>
               <p className="text-xs text-muted-foreground">
-                Off-chain verify_apass + on-chain freeze/mint (tx links open MonadVision).
+                API audit events + chain indexer (TransferChecked / ATokenIssued / market) —
+                tx links open MonadVision.
               </p>
             </CardHeader>
             <CardContent className="max-h-[480px] space-y-2 overflow-y-auto">

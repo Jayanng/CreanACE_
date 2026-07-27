@@ -12,6 +12,7 @@ import { RampModule } from './ramp/ramp.module';
 import { WebhookModule } from './webhooks/webhook.module';
 import { EventsModule } from './events/events.module';
 import { ChainModule } from './chain/chain.module';
+import { IndexerModule } from './indexer/indexer.module';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { ChainModule } from './chain/chain.module';
     RampModule,
     WebhookModule,
     EventsModule,
+    IndexerModule,
   ],
 })
 export class AppModule {}

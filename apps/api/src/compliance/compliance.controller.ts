@@ -68,31 +68,40 @@ export class ComplianceController {
       amount: string;
     },
   ) {
-    const verdict = await this.cv.client.verifyAPass(
-      body.chain,
-      body.atoken,
-      body.to,
-    );
-    const allowed = verdict.code === 4;
+    // Defense-in-depth: both recipient AND sender must pass verify_apass
+    // (sender freeze must block outbound moves — mirrors on-chain engine).
+    const [toVerdict, fromVerdict] = await Promise.all([
+      this.cv.client.verifyAPass(body.chain, body.atoken, body.to),
+      this.cv.client.verifyAPass(body.chain, body.atoken, body.from),
+    ]);
+    const allowed = toVerdict.code === 4 && fromVerdict.code === 4;
+    const blocking = toVerdict.code !== 4 ? toVerdict : fromVerdict;
+    const txHash = `0xtx${Date.now().toString(16)}`;
     try {
       await this.prisma.auditEvent.create({
         data: {
           kind: 'TransferCheck',
-          payload: { ...body, verdict, allowed },
+          payload: {
+            ...body,
+            toVerdict,
+            fromVerdict,
+            allowed,
+            layer: 'api+verify_apass',
+          },
           blockNumber: 0,
-          txHash: `0xtx${Date.now().toString(16)}`,
+          txHash,
         },
       });
       await this.prisma.transfer.create({
         data: {
-          txHash: `0xtx${Date.now().toString(16)}`,
+          txHash,
           chain: body.chain,
           tokenAddr: body.atoken,
           fromAddr: body.from,
           toAddr: body.to,
           amount: body.amount,
           allowed,
-          reason: allowed ? null : verdict.message,
+          reason: allowed ? null : blocking.message,
           blockNumber: 0,
         },
       });
@@ -102,16 +111,27 @@ export class ComplianceController {
     this.events.broadcast('compliance', {
       kind: 'TransferCheck',
       ...body,
-      code: verdict.code,
-      message: verdict.message,
+      code: blocking.code,
+      message: blocking.message,
+      toCode: toVerdict.code,
+      fromCode: fromVerdict.code,
       allowed,
     });
     if (!allowed) {
-      return { code: '0002', message: verdict.message, data: { allowed, verdict } };
+      return {
+        code: '0002',
+        message: blocking.message,
+        data: { allowed, toVerdict, fromVerdict },
+      };
     }
     return {
       code: '0000',
-      data: { allowed: true, verdict, settledAt: new Date().toISOString() },
+      data: {
+        allowed: true,
+        toVerdict,
+        fromVerdict,
+        settledAt: new Date().toISOString(),
+      },
     };
   }
 

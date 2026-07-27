@@ -107,6 +107,12 @@ export default function LandingPage() {
             <strong>A-Token</strong>), gated by <strong>CVI / A-Pass</strong>. Compliance is not a
             checkbox at onboarding — it runs on <em>every</em> state change, off-chain and on Monad.
           </p>
+          <p className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+            <strong className="text-slate-900">Problem:</strong> tokenized RWAs break when any
+            wallet can receive them. Issuers need rules at launch; investors need a clear pass/fail
+            before trade; compliance needs freeze + Travel Rule with on-chain proof—not a bolt-on
+            KYC badge.
+          </p>
           <div className="flex flex-wrap gap-3">
             <Button asChild size="lg">
               <Link href="/issuer">Start Issuing</Link>
@@ -128,6 +134,28 @@ export default function LandingPage() {
             A-Pass tier 50 · A-Token ISSUED · countries US / SG
           </p>
         </div>
+      </section>
+
+      <section className="grid gap-4 rounded-2xl border bg-white p-6 sm:grid-cols-3">
+        {[
+          {
+            who: 'Issuer',
+            value: 'Ship an A-Token with min_tier / countries at launch—no custom compliance stack.',
+          },
+          {
+            who: 'Investor',
+            value: 'See verify_apass codes before you trade: pass, no pass, frozen, or under-tier.',
+          },
+          {
+            who: 'Compliance',
+            value: 'Freeze a wallet, watch Monad tx + feed, export Travel Rule for auditors.',
+          },
+        ].map((u) => (
+          <div key={u.who}>
+            <div className="text-xs font-semibold uppercase tracking-wide text-brand">{u.who}</div>
+            <p className="mt-1 text-sm text-muted-foreground">{u.value}</p>
+          </div>
+        ))}
       </section>
 
       <section className="rounded-2xl border bg-amber-50/50 p-6">

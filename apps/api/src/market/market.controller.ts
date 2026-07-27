@@ -156,6 +156,8 @@ export class MarketController {
       return { code: '0001', message: 'tokenAddr or offerId required', data: null };
     }
 
+    // Pre-check buyer with the same Cooperate path as the EligibilityPill
+    // (POST /verify_apass). Nested data.code is the verdict, not outer envelope.
     const verdict = await this.cv.client.verifyAPass(chain, tokenAddr, body.buyer);
     await this.audit(
       'MarketTake',
@@ -167,6 +169,10 @@ export class MarketController {
         offerId: body.offerId,
         code: verdict.code,
         message: verdict.message,
+        magickLink: verdict.magickLink,
+        layer: 'api+verify_apass',
+        note:
+          'On-chain SecondaryMarket.takeOffer re-checks via ComplianceEngine when called from a wallet',
       },
       verdict.code === 4,
     );
@@ -175,11 +181,17 @@ export class MarketController {
       return {
         code: '0002',
         message: verdict.message,
-        data: { taken: false, verdict },
+        data: {
+          taken: false,
+          verdict,
+          reasonCode: verdict.code,
+          // 1 AToken not found · 2 No A-Pass · 3 Frozen/expired/under-tier · 4 OK
+        },
       };
     }
 
-    // Soft settlement: mark offer inactive when offerId present
+    // Soft settlement for demo speed; production uses SecondaryMarket.takeOffer
+    // with ERC-20 approvals. Offer book still gates on Cleanverse first.
     try {
       if (body.offerId != null) {
         await this.prisma.offer.update({
@@ -199,6 +211,8 @@ export class MarketController {
         tokenAddr,
         chain,
         verdict,
+        settlement: 'soft',
+        secondaryMarket: '0x76cD8D8B56231F01A311e87bF16E51fD19C4C782',
         settledAt: new Date().toISOString(),
       },
     };

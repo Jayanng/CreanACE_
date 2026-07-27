@@ -7,6 +7,7 @@ import { useQuery } from '@tanstack/react-query';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { endpoints } from '@/lib/api';
+import { RolePicker } from '@/components/role-picker';
 
 const links = [
   { href: '/', label: 'Home' },
@@ -53,7 +54,7 @@ export function Nav() {
           ))}
         </nav>
 
-        <div className="ml-auto flex items-center gap-2">
+        <div className="relative ml-auto flex items-center gap-2">
           {mode && (
             <span
               className={cn(
@@ -69,8 +70,11 @@ export function Nav() {
               />
               {mode}
               {bridge ? ' · chain' : ''}
+              {health.data?.data?.indexer?.enabled ? ' · idx' : ''}
             </span>
           )}
+
+          <RolePicker compact />
 
           {isConnected ? (
             <div className="flex items-center gap-2">

@@ -1,15 +1,36 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+  private readonly log = new Logger(PrismaService.name);
+
+  constructor() {
+    const url = process.env.DATABASE_URL;
+    super(
+      url
+        ? {
+            datasources: { db: { url } },
+            log: ['error', 'warn'],
+          }
+        : undefined,
+    );
+  }
+
   async onModuleInit() {
+    if (!process.env.DATABASE_URL) {
+      this.log.warn('DATABASE_URL missing — continuing without DB');
+      return;
+    }
     try {
       await this.$connect();
-    } catch {
-      // Allow boot without DB during scaffold / offline demos
-      // eslint-disable-next-line no-console
-      console.warn('[prisma] connect failed — continuing without DB');
+      // cheap probe so we know tables exist
+      await this.$queryRaw`SELECT 1`;
+      this.log.log('Prisma connected to DATABASE_URL');
+    } catch (e) {
+      this.log.warn(
+        `Prisma connect failed — continuing without DB: ${(e as Error).message}`,
+      );
     }
   }
 

@@ -30,6 +30,13 @@ export const endpoints = {
       chainBridge?: boolean;
       signer?: string;
       chainId?: number;
+      block?: number;
+      indexer?: {
+        enabled: boolean;
+        lastProcessedBlock: number;
+        pollMs: number;
+        batch: number;
+      };
       contracts?: Record<string, string>;
     }>('/healthz'),
   verifyAPass: (body: { chain: string; atoken: string; address: string }) =>

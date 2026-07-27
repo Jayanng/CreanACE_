@@ -3,8 +3,11 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  // Pooled URL for app queries (Neon pooler / serverless-friendly)
+  url       = env("DATABASE_URL")
+  // Direct URL for migrate / introspect (bypasses PgBouncer)
+  directUrl = env("DIRECT_URL")
 }
 
 model User {
