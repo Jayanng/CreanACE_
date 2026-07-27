@@ -1,9 +1,14 @@
 import { Controller, Get } from '@nestjs/common';
 import { CleanverseService } from '../cleanverse/cleanverse.service';
+import { ChainService } from '../chain/chain.service';
+import { monadTestnetDeployments } from '@cleanace/shared';
 
 @Controller()
 export class HealthController {
-  constructor(private readonly cv: CleanverseService) {}
+  constructor(
+    private readonly cv: CleanverseService,
+    private readonly chain: ChainService,
+  ) {}
 
   @Get('healthz')
   healthz() {
@@ -11,9 +16,18 @@ export class HealthController {
       code: '0000',
       data: {
         ok: true as const,
-        chainId: Number(process.env.NEXT_PUBLIC_CHAIN_ID ?? process.env.CHAIN_ID ?? 10143),
+        chainId: monadTestnetDeployments.chainId,
         block: 0,
         cleanverseMode: this.cv.mode,
+        chainBridge: this.chain.isEnabled,
+        signer: this.chain.signerAddress,
+        contracts: {
+          ATokenRegistry: monadTestnetDeployments.ATokenRegistry,
+          ATokenFactory: monadTestnetDeployments.ATokenFactory,
+          ComplianceEngine: monadTestnetDeployments.ComplianceEngine,
+          SecondaryMarket: monadTestnetDeployments.SecondaryMarket,
+          MockUSDC: monadTestnetDeployments.MockUSDC,
+        },
       },
     };
   }

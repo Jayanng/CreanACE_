@@ -5,6 +5,7 @@
   "scripts": {
     "build": "forge build",
     "test": "forge test -vvv",
-    "abi:export": "node scripts/export-abis.mjs"
+    "abi:export": "node scripts/export-abis.mjs",
+    "deploy:monad": "forge script script/Deploy.s.sol:DeployScript --rpc-url ${MONAD_RPC_URL:-https://testnet-rpc.monad.xyz} --broadcast --legacy -vvv"
   }
 }

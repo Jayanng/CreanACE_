@@ -1,24 +1,79 @@
-# Secrets — NEVER commit
+# Secrets & env — NEVER commit real credentials
 .env
 .env.*
 !.env.example
+.env.sandbox
+.env.local
+.env.development
+.env.production
+.env.test
+*.env
+!.env.example
+
+# API keys / crypto material
 *.pem
 *.key
+*.p12
+*.pfx
+secrets/
+.secrets/
+**/credentials.json
+**/service-account*.json
 
-# Hackathon working docs (local only)
+# Hackathon working docs (local only — may contain keys)
 Docs.md
-CleanACE_Build_Guide_ALIGNED_4137e39c.md
+CleanACE_Build_Guide*.md
+*_Build_Guide*.md
+docs.local/
 
-# Node / build
+# Node / package managers
 node_modules/
+.pnpm-store/
+.npm/
+.yarn/
+.turbo/
+
+# Next.js / frontend build
 .next/
 out/
 dist/
+build/
+.vercel/
+
+# Nest / backend build
+apps/api/dist/
+
+# Foundry / Solidity
 cache/
+out/
 forge-artifacts/
 broadcast/
-coverage/
+packages/contracts/cache/
+packages/contracts/out/
+packages/contracts/broadcast/
+lib/
 
-# Misc
-.DS_Store
+# Prisma / local DB dumps
+*.db
+*.sqlite
+prisma/*.db
+
+# Logs & coverage
+coverage/
 *.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Misc local
+*.local
+tmp/
+.temp/

@@ -1,12 +1,15 @@
 'use client';
 
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { endpoints } from '@/lib/api';
+import { addressUrl, extractOnchainLinks, MONAD_CONTRACTS, MONAD_EXPLORER, txUrl } from '@/lib/explorer';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { TxLink } from '@/components/ui/tx-link';
+import { PageHeader } from '@/components/page-header';
 
 const PERSONAS = [
   {
@@ -33,18 +36,36 @@ const PERSONAS = [
 
 const DEMO_ATOKEN = '0xATOKREALESTATE010000000000000000000001';
 
+type FeedRow = {
+  t: number;
+  text: string;
+  ok?: boolean;
+  txHash?: string;
+  bindTxHash?: string;
+  chainWallet?: string;
+  token?: string;
+};
+
+type OnchainUpdate = {
+  txHash?: string;
+  bindTxHash?: string;
+  chainWallet?: string;
+  skipped?: boolean;
+  reason?: string;
+};
+
 export default function CompliancePage() {
+  const qc = useQueryClient();
   const [persona, setPersona] = useState<(typeof PERSONAS)[number]>(PERSONAS[0]);
   const [result, setResult] = useState<{
     code: number;
     message: string;
   } | null>(null);
-  const [feed, setFeed] = useState<
-    { t: number; text: string; ok?: boolean }[]
-  >([
+  const [lastOnchain, setLastOnchain] = useState<OnchainUpdate | null>(null);
+  const [feed, setFeed] = useState<FeedRow[]>([
     {
       t: Date.now(),
-      text: 'Compliance Console ready — mode from /healthz',
+      text: 'Compliance Console ready — activity + Monad freeze/mint txs',
       ok: true,
     },
   ]);
@@ -54,6 +75,50 @@ export default function CompliancePage() {
     queryFn: () => endpoints.healthz(),
     refetchInterval: 10_000,
   });
+
+  const activity = useQuery({
+    queryKey: ['compliance-activity'],
+    queryFn: async () => {
+      const r = await endpoints.activity();
+      return (
+        (r.data as Array<{
+          kind: string;
+          payload: Record<string, unknown>;
+          createdAt: string;
+          txHash: string;
+        }>) ?? []
+      );
+    },
+    refetchInterval: 4_000,
+  });
+
+  useEffect(() => {
+    if (!activity.data?.length) return;
+    const rows: FeedRow[] = activity.data.slice(0, 30).map((ev) => {
+      const allowed = ev.payload?.allowed as boolean | undefined;
+      const code = ev.payload?.code as number | undefined;
+      const links = extractOnchainLinks(ev.payload);
+      const tx = links.txHash || (txUrl(ev.txHash) ? ev.txHash : undefined);
+      const msg =
+        (ev.payload?.message as string) ||
+        (ev.payload?.wallet as string) ||
+        (links.token as string) ||
+        ev.txHash;
+      return {
+        t: new Date(ev.createdAt).getTime(),
+        text: `${ev.kind}${code != null ? ` code=${code}` : ''} — ${msg}`,
+        ok: allowed !== false && (code == null || code === 4),
+        txHash: tx,
+        bindTxHash: links.bindTxHash,
+        chainWallet: links.chainWallet,
+        token: links.token,
+      };
+    });
+    setFeed((prev) => {
+      const boot = prev.filter((p) => p.text.includes('Compliance Console ready'));
+      return [...boot.slice(0, 1), ...rows];
+    });
+  }, [activity.data]);
 
   const simulate = useMutation({
     mutationFn: async () => {
@@ -66,14 +131,8 @@ export default function CompliancePage() {
     },
     onSuccess: (data) => {
       setResult(data);
-      setFeed((f) => [
-        {
-          t: Date.now(),
-          text: `Simulate ${persona.label} → code=${data.code}: ${data.message}`,
-          ok: data.code === 4,
-        },
-        ...f,
-      ]);
+      toast.message(`code ${data.code}: ${data.message}`);
+      qc.invalidateQueries({ queryKey: ['compliance-activity'] });
     },
   });
 
@@ -84,31 +143,79 @@ export default function CompliancePage() {
         wallet: { chain: 'base', address: PERSONAS[3].wallet },
         blacklistReason: status === '2' ? 'demo freeze' : undefined,
       });
-      return { status, data: r.data };
+      return {
+        status,
+        data: r.data as {
+          txHash?: string;
+          onchain?: OnchainUpdate;
+        },
+      };
     },
-    onSuccess: ({ status }) => {
-      const text =
+    onSuccess: ({ status, data }) => {
+      const oc = data.onchain ?? {};
+      setLastOnchain(oc);
+      const label =
         status === '2'
-          ? 'A-Pass FROZEN — holdings locked'
-          : 'A-Pass RESTORED — holdings unlocked';
-      toast.message(text);
-      setFeed((f) => [{ t: Date.now(), text, ok: status === '1' }, ...f]);
+          ? 'A-Pass FROZEN on Cleanverse + Monad'
+          : 'A-Pass RESTORED on Cleanverse + Monad';
+      const href = txUrl(oc.txHash ?? data.txHash);
+      if (href) {
+        toast.success(label, {
+          description: `tx ${oc.txHash ?? data.txHash}`,
+          action: {
+            label: 'Explorer',
+            onClick: () => window.open(href, '_blank'),
+          },
+        });
+      } else if (oc.skipped) {
+        toast.message(label, { description: oc.reason ?? 'on-chain skipped' });
+      } else {
+        toast.message(label);
+      }
+      qc.invalidateQueries({ queryKey: ['compliance-activity'] });
+      setPersona(PERSONAS[3]);
     },
   });
 
-  const mode = health.data?.data?.cleanverseMode ?? '…';
+  const healthData = health.data?.data as
+    | {
+        cleanverseMode?: string;
+        chainBridge?: boolean;
+        signer?: string;
+        contracts?: Record<string, string>;
+      }
+    | undefined;
+  const mode = healthData?.cleanverseMode ?? '…';
+  const bridge = healthData?.chainBridge;
 
   return (
     <div className="space-y-6">
+      <PageHeader
+        title="Compliance Console"
+        description="Judge surface: persona simulation, freeze/restore with Monad txs, live audit feed."
+      />
+
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-slate-50 px-4 py-3 text-sm">
         <div className="flex flex-wrap items-center gap-3">
           <span className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+            <span
+              className={`h-2 w-2 rounded-full ${bridge ? 'bg-emerald-500' : 'bg-amber-400'}`}
+            />
             System Health
           </span>
           <Badge>Cleanverse: {mode}</Badge>
-          <Badge className="bg-white">Chain: Monad / Base demo</Badge>
-          <Badge className="bg-white">WS: polling fallback</Badge>
+          <Badge className={bridge ? 'bg-emerald-50 text-emerald-900' : 'bg-white'}>
+            Chain bridge: {bridge ? 'ON' : 'off'}
+          </Badge>
+          <Badge className="bg-white">Monad · feed 4s</Badge>
+          <a
+            href={MONAD_EXPLORER}
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs text-teal-700 underline-offset-2 hover:underline"
+          >
+            MonadVision ↗
+          </a>
         </div>
       </div>
 
@@ -117,8 +224,11 @@ export default function CompliancePage() {
           <Card>
             <CardHeader>
               <CardTitle>Live Activity Feed</CardTitle>
+              <p className="text-xs text-muted-foreground">
+                Off-chain verify_apass + on-chain freeze/mint (tx links open MonadVision).
+              </p>
             </CardHeader>
-            <CardContent className="max-h-[420px] space-y-2 overflow-y-auto">
+            <CardContent className="max-h-[480px] space-y-2 overflow-y-auto">
               {feed.map((row) => (
                 <div
                   key={row.t + row.text}
@@ -127,12 +237,49 @@ export default function CompliancePage() {
                   <span className={row.ok ? 'text-emerald-600' : 'text-rose-600'}>
                     {row.ok ? '✓' : '✗'}
                   </span>
-                  <div className="flex-1">
+                  <div className="min-w-0 flex-1 space-y-1">
                     <div>{row.text}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {new Date(row.t).toLocaleTimeString()}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      <span>{new Date(row.t).toLocaleTimeString()}</span>
+                      {row.txHash && (
+                        <span className="inline-flex items-center gap-1">
+                          tx <TxLink hash={row.txHash} />
+                        </span>
+                      )}
+                      {row.bindTxHash && (
+                        <span className="inline-flex items-center gap-1">
+                          bind <TxLink hash={row.bindTxHash} />
+                        </span>
+                      )}
+                      {row.chainWallet && (
+                        <span className="inline-flex items-center gap-1">
+                          wallet <TxLink address={row.chainWallet} />
+                        </span>
+                      )}
+                      {row.token && (
+                        <span className="inline-flex items-center gap-1">
+                          token <TxLink address={row.token} />
+                        </span>
+                      )}
                     </div>
                   </div>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Deployed contracts</CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-2 sm:grid-cols-2">
+              {Object.entries(healthData?.contracts ?? MONAD_CONTRACTS).map(([name, addr]) => (
+                <div
+                  key={name}
+                  className="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                >
+                  <span className="font-medium">{name}</span>
+                  <TxLink address={addr} />
                 </div>
               ))}
             </CardContent>
@@ -168,7 +315,17 @@ export default function CompliancePage() {
               </label>
               <p className="font-mono text-xs text-muted-foreground">{persona.wallet}</p>
               <p className="text-xs text-muted-foreground">
-                Target A-Token: ATOK-RE-01 (min_tier=30, whitelist US/SG/DE)
+                Target A-Token: ATOK-RE-01 (min_tier=30). Codes: 4=pass, 1=no token, 2=ineligible,
+                3=frozen. Freeze hits{' '}
+                <a
+                  className="text-teal-700 underline"
+                  href={addressUrl(MONAD_CONTRACTS.ATokenRegistry) ?? '#'}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  ATokenRegistry.setStatus
+                </a>
+                .
               </p>
               <Button
                 className="w-full"
@@ -197,19 +354,51 @@ export default function CompliancePage() {
                   variant="destructive"
                   size="sm"
                   className="flex-1"
+                  disabled={freeze.isPending}
                   onClick={() => freeze.mutate('2')}
                 >
-                  Freeze A-Pass
+                  {freeze.isPending ? 'On-chain…' : 'Freeze A-Pass'}
                 </Button>
                 <Button
                   variant="outline"
                   size="sm"
                   className="flex-1"
+                  disabled={freeze.isPending}
                   onClick={() => freeze.mutate('1')}
                 >
                   Restore
                 </Button>
               </div>
+
+              {lastOnchain && (
+                <div className="space-y-1.5 rounded-2xl border bg-white p-3 text-xs">
+                  <div className="font-medium text-slate-800">Last freeze/restore (Monad)</div>
+                  {lastOnchain.skipped ? (
+                    <p className="text-amber-800">Skipped: {lastOnchain.reason}</p>
+                  ) : (
+                    <>
+                      {lastOnchain.txHash && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-muted-foreground">setStatus</span>
+                          <TxLink hash={lastOnchain.txHash} />
+                        </div>
+                      )}
+                      {lastOnchain.bindTxHash && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-muted-foreground">bindAPass</span>
+                          <TxLink hash={lastOnchain.bindTxHash} />
+                        </div>
+                      )}
+                      {lastOnchain.chainWallet && (
+                        <div className="flex justify-between gap-2">
+                          <span className="text-muted-foreground">chain wallet</span>
+                          <TxLink address={lastOnchain.chainWallet} />
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -229,6 +418,7 @@ export default function CompliancePage() {
                   toast.success(
                     `Report: ${(r.data as { fileName?: string })?.fileName ?? 'ok'}`,
                   );
+                  qc.invalidateQueries({ queryKey: ['compliance-activity'] });
                 }}
               >
                 Download sample PDF

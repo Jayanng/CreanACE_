@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @cleanace/cleanverse — Cleanverse Cooperate API v5.6 adapter.
  *
  * Factory:

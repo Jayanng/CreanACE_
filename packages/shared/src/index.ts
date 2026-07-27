@@ -29,5 +29,36 @@ export type Healthz = {
   cleanverseMode: 'mock' | 'live';
 };
 
-// Placeholder for forge-exported ABIs (filled by packages/contracts abi:export)
-export const abis = {} as const;
+export {
+  ATokenRegistryAbi,
+  AuditEmitterAbi,
+  ComplianceEngineAbi,
+  CompliantRWATokenAbi,
+  ATokenFactoryAbi,
+  SecondaryMarketAbi,
+  MockUSDCAbi,
+} from './abis';
+
+export { monadTestnetDeployments } from './deployments/monad-testnet';
+export type { MonadTestnetDeployments } from './deployments/monad-testnet';
+
+import {
+  ATokenRegistryAbi,
+  AuditEmitterAbi,
+  ComplianceEngineAbi,
+  CompliantRWATokenAbi,
+  ATokenFactoryAbi,
+  SecondaryMarketAbi,
+  MockUSDCAbi,
+} from './abis';
+
+/** Convenience map of forge-exported ABIs */
+export const abis = {
+  ATokenRegistry: ATokenRegistryAbi,
+  AuditEmitter: AuditEmitterAbi,
+  ComplianceEngine: ComplianceEngineAbi,
+  CompliantRWAToken: CompliantRWATokenAbi,
+  ATokenFactory: ATokenFactoryAbi,
+  SecondaryMarket: SecondaryMarketAbi,
+  MockUSDC: MockUSDCAbi,
+} as const;

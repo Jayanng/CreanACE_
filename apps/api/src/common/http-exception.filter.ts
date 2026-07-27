@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { ApiError } from '@cleanace/cleanverse';
 import { ZodError } from 'zod';
+import { InvalidBoundaryInputError } from '../chain/validators';
 
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -19,6 +20,19 @@ export class AllExceptionsFilter implements ExceptionFilter {
         code: '0001',
         message: 'validation failed',
         data: { issues: exception.issues },
+      });
+    }
+
+    // Boundary validators (chain.service.ts → viem) throw this. Map to 400 so
+    // callers see a clean BadRequest envelope instead of a 500.
+    if (exception instanceof InvalidBoundaryInputError) {
+      return res.status(HttpStatus.BAD_REQUEST).json({
+        code: '0001',
+        message: exception.message,
+        data: {
+          field: exception.field,
+          issue: exception.issue,
+        },
       });
     }
 

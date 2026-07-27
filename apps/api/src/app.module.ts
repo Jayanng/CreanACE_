@@ -11,11 +11,17 @@ import { ComplianceModule } from './compliance/compliance.module';
 import { RampModule } from './ramp/ramp.module';
 import { WebhookModule } from './webhooks/webhook.module';
 import { EventsModule } from './events/events.module';
+import { ChainModule } from './chain/chain.module';
 
 @Module({
   imports: [
-    ConfigModule.forRoot({ isGlobal: true }),
+    ConfigModule.forRoot({
+      isGlobal: true,
+      // Load monorepo root secrets without committing them
+      envFilePath: ['.env', '../../.env', '../../.env.deploy', '../../.env.sandbox'],
+    }),
     PrismaModule,
+    ChainModule,
     CleanverseModule,
     HealthModule,
     APassModule,

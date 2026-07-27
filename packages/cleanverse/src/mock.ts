@@ -126,23 +126,32 @@ export function createMockAdapter(): CleanverseAdapter {
     Object.entries(SEED_APASS).map(([k, v]) => [k, { ...v, countries: [...v.countries] }]),
   );
 
-  const tokens = new Map(
+  type TokenState = {
+    address: string;
+    symbol: string;
+    name: string;
+    rules: ComplianceRule[];
+    paused: boolean;
+  };
+
+  const cloneRules = (rules: ComplianceRule[]): ComplianceRule[] =>
+    rules.map((r) => ({
+      ...r,
+      countries: r.countries ? [...r.countries] : undefined,
+    }));
+
+  const tokens = new Map<string, TokenState>(
     Object.values(SEED_ATOKENS).map((t) => [
       t.address.toLowerCase(),
       {
-        ...t,
-        rules: t.rules.map((r) => ({ ...r, countries: r.countries ? [...r.countries] : undefined })),
+        address: t.address,
+        symbol: t.symbol,
+        name: t.name,
+        rules: cloneRules(t.rules),
+        paused: t.paused,
       },
     ]),
   );
-
-  // also index seed by symbol helper
-  for (const t of Object.values(SEED_ATOKENS)) {
-    tokens.set(t.address.toLowerCase(), {
-      ...t,
-      rules: t.rules.map((r) => ({ ...r, countries: r.countries ? [...r.countries] : undefined })),
-    });
-  }
 
   const applies = new Map<string, ApplyRow>();
   const quotes = new Map<string, QuoteEntry>();
@@ -430,7 +439,10 @@ export function createMockAdapter(): CleanverseAdapter {
     async addATokenRule(input: RuleMutationInput): Promise<TxResult> {
       const t = tokens.get(normalizeAddr(input.atoken));
       if (!t) throw new ApiError({ code: '0002', message: 'AToken not found' });
-      t.rules.push(input.rule);
+      t.rules.push({
+        ...input.rule,
+        countries: input.rule.countries ? [...input.rule.countries] : undefined,
+      });
       return { txHash: `0x${randomBytes(32).toString('hex')}`, success: true };
     },
 
@@ -463,7 +475,13 @@ export function createMockAdapter(): CleanverseAdapter {
         // allow pausing seed tokens by cloning into mutable map
         const seed = SEED_ATOKEN_BY_ADDRESS[normalizeAddr(atoken)];
         if (!seed) throw new ApiError({ code: '0002', message: 'AToken not found' });
-        tokens.set(normalizeAddr(atoken), { ...seed, rules: [...seed.rules], paused });
+        tokens.set(normalizeAddr(atoken), {
+          address: seed.address,
+          symbol: seed.symbol,
+          name: seed.name,
+          rules: cloneRules(seed.rules),
+          paused,
+        });
       } else {
         t.paused = paused;
       }

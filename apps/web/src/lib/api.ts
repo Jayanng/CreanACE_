@@ -23,7 +23,15 @@ export async function api<T>(
 }
 
 export const endpoints = {
-  healthz: () => api<{ ok: boolean; cleanverseMode: string }>('/healthz'),
+  healthz: () =>
+    api<{
+      ok: boolean;
+      cleanverseMode: string;
+      chainBridge?: boolean;
+      signer?: string;
+      chainId?: number;
+      contracts?: Record<string, string>;
+    }>('/healthz'),
   verifyAPass: (body: { chain: string; atoken: string; address: string }) =>
     api('/apass/verify', { method: 'POST', body: JSON.stringify(body) }),
   queryAPass: (chain: string, addr: string) => api(`/apass/${chain}/${addr}`),
@@ -40,7 +48,25 @@ export const endpoints = {
   simulate: (body: { chain: string; atoken: string; address: string }) =>
     api('/market/simulate', { method: 'POST', body: JSON.stringify(body) }),
   offers: () => api('/market/offers'),
+  takeOffer: (body: {
+    offerId?: number;
+    buyer: string;
+    amount: string;
+    chain?: string;
+    tokenAddr?: string;
+  }) => api('/market/take', { method: 'POST', body: JSON.stringify(body) }),
   activity: () => api('/compliance/activity'),
+  portfolio: (address?: string) =>
+    api(
+      `/compliance/portfolio${address ? `?address=${encodeURIComponent(address)}` : ''}`,
+    ),
+  transfer: (body: {
+    chain: string;
+    atoken: string;
+    from: string;
+    to: string;
+    amount: string;
+  }) => api('/compliance/transfer', { method: 'POST', body: JSON.stringify(body) }),
   travelRule: (body: { chain: string; txHash: string }) =>
     api('/compliance/report', { method: 'POST', body: JSON.stringify(body) }),
 };
