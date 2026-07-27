@@ -1,0 +1,21 @@
+{
+  "private": true,
+  "name": "cleanace",
+  "version": "0.1.0",
+  "packageManager": "pnpm@9.0.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter './apps/*' dev",
+    "dev:web": "pnpm --filter @cleanace/web dev",
+    "dev:api": "pnpm --filter @cleanace/api dev",
+    "build": "pnpm --filter './packages/*' build && pnpm --filter './apps/*' build",
+    "test": "pnpm --filter @cleanace/cleanverse test && pnpm --filter @cleanace/contracts test",
+    "test:e2e": "pnpm --filter @cleanace/web test:e2e",
+    "smoke": "node scripts/smoke-sandbox.mjs",
+    "db:migrate": "pnpm --filter @cleanace/api exec prisma migrate dev",
+    "db:generate": "pnpm --filter @cleanace/api exec prisma generate",
+    "seed": "pnpm --filter @cleanace/api seed"
+  }
+}

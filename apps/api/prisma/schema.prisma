@@ -1,0 +1,93 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id             String   @id @default(cuid())
+  wallet         String   @unique
+  customerId     String?
+  cvRecordId     String?
+  chain          String
+  tier           Int
+  subTier        Int
+  group          String
+  subGroup       String
+  countries      String // comma-joined ISO alpha-2
+  status         Int // 1 Active, 2 Frozen
+  expirationTime BigInt
+  createdAt      DateTime @default(now())
+}
+
+model ATokenApply {
+  id                 String    @id @default(cuid())
+  requestId          String    @unique
+  flowType           String // LAUNCH | LAUNCH_WRAPPED | REGISTER_ATOKEN | REGISTER_WRAPPED
+  applyStatus        String // PENDING | APPROVED | ISSUED | REJECTED | ISSUE_FAILED
+  chain              String
+  atokenAddress      String?
+  originTokenAddress String?
+  tokenSymbol        String?
+  txHash             String?
+  callbackStatus     String?
+  callbackAttempts   Int?
+  callbackLastError  String?
+  issuedAt           DateTime?
+  createdAt          DateTime  @default(now())
+}
+
+model Transfer {
+  id            String   @id @default(cuid())
+  txHash        String
+  chain         String
+  tokenAddr     String
+  fromAddr      String
+  toAddr        String
+  amount        String
+  allowed       Boolean
+  reason        String?
+  travelRuleUrl String?
+  blockNumber   Int
+  createdAt     DateTime @default(now())
+}
+
+model Offer {
+  id           String  @id @default(cuid())
+  offerId      Int     @unique
+  tokenAddr    String
+  seller       String
+  amount       String
+  pricePerUnit String
+  quote        String
+  active       Boolean
+}
+
+model AuditEvent {
+  id          String   @id @default(cuid())
+  kind        String
+  payload     Json
+  blockNumber Int
+  txHash      String
+  createdAt   DateTime @default(now())
+}
+
+model RampOrder {
+  id         String   @id @default(cuid())
+  orderId    String   @unique
+  status     String
+  buyOrSell  String
+  wallet     String
+  chain      String
+  quoteToken String
+  payload    Json
+  createdAt  DateTime @default(now())
+}
+
+model IndexerState {
+  id                 String @id @default("singleton")
+  lastProcessedBlock Int    @default(0)
+}

@@ -1,0 +1,24 @@
+# Secrets — NEVER commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Hackathon working docs (local only)
+Docs.md
+CleanACE_Build_Guide_ALIGNED_4137e39c.md
+
+# Node / build
+node_modules/
+.next/
+out/
+dist/
+cache/
+forge-artifacts/
+broadcast/
+coverage/
+
+# Misc
+.DS_Store
+*.log
