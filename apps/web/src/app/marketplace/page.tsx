@@ -1,9 +1,11 @@
 'use client';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useState } from 'react';
+import { Suspense, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useAccount } from 'wagmi';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { useAccount, useWriteContract } from 'wagmi';
+import { parseUnits } from 'viem';
 import { toast } from 'sonner';
 import { endpoints } from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,6 +23,7 @@ type Asset = {
   applyStatus: string;
   atokenAddress?: string;
   chain?: string;
+  flowType?: string;
 };
 
 type Offer = {
@@ -33,25 +36,64 @@ type Offer = {
   active: boolean;
 };
 
-const DEMO_BUYERS = [
-  { label: 'Accredited (pass)', addr: '0xACCR000000000000000000000000000000000001' },
-  { label: 'No A-Pass (fail)', addr: '0xNONE000000000000000000000000000000000002' },
-  { label: 'Under-tier (fail)', addr: '0xUTIER00000000000000000000000000000000004' },
-];
+const ERC20_APPROVE_ABI = [
+  {
+    name: 'approve',
+    type: 'function' as const,
+    stateMutability: 'nonpayable' as const,
+    inputs: [
+      { name: 'spender', type: 'address' as const },
+      { name: 'amount', type: 'uint256' as const },
+    ],
+    outputs: [{ name: '', type: 'bool' as const }],
+  },
+] as const;
 
-export default function MarketplacePage() {
+const MARKET_TAKE_ABI = [
+  {
+    name: 'takeOffer',
+    type: 'function' as const,
+    stateMutability: 'nonpayable' as const,
+    inputs: [
+      { name: 'offerId', type: 'uint256' as const },
+      { name: 'amount', type: 'uint256' as const },
+    ],
+    outputs: [],
+  },
+] as const;
+
+function MarketplaceInner() {
   const { address } = useAccount();
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Asset | null>(null);
   const [amount, setAmount] = useState('100');
-  const [buyerOverride, setBuyerOverride] = useState(DEMO_BUYERS[0].addr);
+
+  const [step, setStep] = useState<'idle' | 'approving' | 'taking'>('idle');
+
+  const { writeContractAsync } = useWriteContract();
+
+  // URL-synced filters — shareable/bookmarkable, no extra deps (native Next router)
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const q = searchParams.get('q') ?? '';
+  const wrappedOnly = searchParams.get('wrapped') === '1';
+  const sort = searchParams.get('sort') ?? 'name';
+
+  function setFilter(key: string, value: string | null) {
+    const params = new URLSearchParams(searchParams.toString());
+    if (value === null || value === '') params.delete(key);
+    else params.set(key, value);
+    const qs = params.toString();
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+  }
 
   const assets = useQuery({
     queryKey: ['marketplace-assets'],
     queryFn: async () => {
       const r = await endpoints.myATokens();
       const items = ((r.data as { items?: Asset[] })?.items ?? []).filter(
-        (i) => i.applyStatus === 'ISSUED' || i.requestId.startsWith('SEED_'),
+        (i) => i.applyStatus === 'ISSUED',
       );
       return items;
     },
@@ -73,34 +115,112 @@ export default function MarketplacePage() {
     );
   }, [selected, offers.data]);
 
-  const buyer = buyerOverride || address || '';
+  // Apply URL filters to the asset list (additive — raw query untouched)
+  const filteredAssets = useMemo(() => {
+    let list = assets.data ?? [];
+    if (q.trim()) {
+      const needle = q.trim().toLowerCase();
+      list = list.filter(
+        (a) =>
+          (a.tokenName ?? '').toLowerCase().includes(needle) ||
+          (a.tokenSymbol ?? '').toLowerCase().includes(needle) ||
+          (a.atokenAddress ?? '').toLowerCase().includes(needle),
+      );
+    }
+    if (wrappedOnly) {
+      list = list.filter((a) => (a.flowType ?? '').toUpperCase().includes('WRAPPED'));
+    }
+    const sorted = [...list];
+    if (sort === 'name') {
+      sorted.sort((a, b) =>
+        (a.tokenName ?? a.tokenSymbol ?? '').localeCompare(b.tokenName ?? b.tokenSymbol ?? ''),
+      );
+    } else if (sort === 'symbol') {
+      sorted.sort((a, b) => (a.tokenSymbol ?? '').localeCompare(b.tokenSymbol ?? ''));
+    }
+    return sorted;
+  }, [assets.data, q, wrappedOnly, sort]);
 
   const take = useMutation({
     mutationFn: async () => {
       if (!selected?.atokenAddress) throw new Error('No asset selected');
-      if (!buyer) throw new Error('Connect wallet or choose a demo buyer');
+      if (!address) throw new Error('Connect your wallet to trade');
+
+      // Step 1: API pre-check (verify_apass) — returns contract addresses if eligible
       const r = await endpoints.takeOffer({
         offerId: matchingOffer?.offerId,
-        buyer,
+        buyer: address,
         amount,
-        chain: selected.chain ?? 'base',
+        chain: 'monad-testnet',
         tokenAddr: selected.atokenAddress,
       });
       if (r.code !== '0000') {
-        throw new Error(r.message ?? 'Trade blocked by A-Pass verification');
+        throw new Error((r as { message?: string }).message ?? 'Trade blocked by A-Pass verification');
       }
-      return r.data as { taken: boolean; settledAt?: string; verdict?: { code: number } };
+      const meta = r.data as {
+        eligible: boolean;
+        offerId: number;
+        tokenAddr: string;
+        amount: string;
+        secondaryMarket: string;
+        mockUsdc: string;
+        verdict: { code: number };
+      };
+
+      const tokenAmt = parseUnits(amount, 6);
+      // Cost = amount * pricePerUnit / 1e18 (pricePerUnit is scaled 1e18)
+      const price = matchingOffer ? BigInt(matchingOffer.pricePerUnit) : 1_050_000_000_000_000n;
+      const cost = (tokenAmt * price) / 10n ** 18n;
+      // Approve with 10% buffer
+      const approveCost = (cost * 110n) / 100n;
+
+      // Step 2: Approve MockUSDC spend
+      setStep('approving');
+      const approveTx = await writeContractAsync({
+        address: meta.mockUsdc as `0x${string}`,
+        abi: ERC20_APPROVE_ABI,
+        functionName: 'approve',
+        args: [meta.secondaryMarket as `0x${string}`, approveCost],
+      });
+      toast.info('Approval submitted — waiting for confirmation…', { id: 'approve' });
+
+      // Step 3: takeOffer
+      setStep('taking');
+      const takeTx = await writeContractAsync({
+        address: meta.secondaryMarket as `0x${string}`,
+        abi: MARKET_TAKE_ABI,
+        functionName: 'takeOffer',
+        args: [BigInt(meta.offerId), tokenAmt],
+      });
+
+      return { approveTx, takeTx, verdict: meta.verdict };
     },
     onSuccess: (data) => {
-      toast.success(
-        `Trade settled — verify_apass code ${data.verdict?.code ?? 4}`,
-        { description: data.settledAt },
-      );
+      setStep('idle');
+      toast.dismiss('approve');
+      toast.success(`Trade settled on-chain — verify_apass code ${data.verdict?.code ?? 4}`, {
+        description: (
+          <span>
+            <TxLink address={data.takeTx} label="View tx" />
+          </span>
+        ) as unknown as string,
+      });
       qc.invalidateQueries({ queryKey: ['market-offers'] });
       qc.invalidateQueries({ queryKey: ['compliance-activity'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setStep('idle');
+      toast.dismiss('approve');
+      toast.error(e.message);
+    },
   });
+
+  const stepLabel = step === 'approving'
+    ? 'Step 1/2: Approving USDC…'
+    : step === 'taking'
+    ? 'Step 2/2: Submitting trade…'
+    : 'Execute trade';
 
   return (
     <div className="space-y-6">
@@ -109,7 +229,7 @@ export default function MarketplacePage() {
         description={
           <>
             Trade A-Tokens with live eligibility. Every take runs{' '}
-            <code className="text-xs">POST /verify_apass</code> before settlement.
+            <code className="text-xs">POST /verify_apass</code> then signs on-chain via your wallet.
           </>
         }
         action={
@@ -119,21 +239,67 @@ export default function MarketplacePage() {
         }
       />
 
+      {/* URL-synced filters — state lives in the query string (shareable links) */}
+      <div className="flex flex-wrap items-center gap-3 rounded-2xl border bg-slate-50 px-4 py-3">
+        <input
+          type="text"
+          value={q}
+          onChange={(e) => setFilter('q', e.target.value)}
+          placeholder="Search name, symbol, or address…"
+          className="min-w-[200px] flex-1 rounded-xl border bg-white px-3 py-2 text-sm"
+        />
+        <label className="flex items-center gap-2 text-sm text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={wrappedOnly}
+            onChange={(e) => setFilter('wrapped', e.target.checked ? '1' : null)}
+          />
+          Wrapped only
+        </label>
+        <select
+          value={sort}
+          onChange={(e) => setFilter('sort', e.target.value)}
+          className="rounded-xl border bg-white px-3 py-2 text-sm"
+        >
+          <option value="name">Sort: Name</option>
+          <option value="symbol">Sort: Symbol</option>
+        </select>
+        {(q || wrappedOnly || sort !== 'name') && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => router.replace(pathname, { scroll: false })}
+          >
+            Clear
+          </Button>
+        )}
+      </div>
+
       {assets.isLoading ? (
         <LoadingBlock rows={3} />
       ) : (assets.data ?? []).length === 0 ? (
         <EmptyState
           title="No issued A-Tokens yet"
-          body="Launch one from the Issuer Hub, or wait for seed assets to load from the mock adapter."
+          body="Launch one from the Issuer Hub first."
           action={
             <Button asChild size="sm">
               <Link href="/issuer">Go to Issuer</Link>
             </Button>
           }
         />
+      ) : filteredAssets.length === 0 ? (
+        <EmptyState
+          title="No assets match your filters"
+          body="Try clearing the search or wrapped-only toggle."
+          action={
+            <Button variant="outline" size="sm" onClick={() => router.replace(pathname, { scroll: false })}>
+              Clear filters
+            </Button>
+          }
+        />
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {(assets.data ?? []).map((a) => (
+          {filteredAssets.map((a) => (
             <Card
               key={a.requestId}
               className={`cursor-pointer transition hover:border-teal-200 hover:shadow-md ${
@@ -150,7 +316,7 @@ export default function MarketplacePage() {
                 </div>
               </CardHeader>
               <CardContent className="space-y-2 text-sm text-muted-foreground">
-                <div>Chain: {a.chain ?? '—'}</div>
+                <div>Chain: {a.chain ?? 'monad-testnet'}</div>
                 <div className="truncate">
                   {a.atokenAddress ? (
                     <TxLink address={a.atokenAddress} />
@@ -169,7 +335,7 @@ export default function MarketplacePage() {
           <CardHeader>
             <CardTitle className="text-base">Open offers</CardTitle>
             <p className="text-xs text-muted-foreground">
-              Seeded demo offers — take still enforces A-Pass eligibility.
+              Live on-chain offers from SecondaryMarket contract.
             </p>
           </CardHeader>
           <CardContent className="space-y-2 text-sm">
@@ -180,7 +346,7 @@ export default function MarketplacePage() {
               >
                 <TxLink address={o.tokenAddr} />
                 <span className="font-medium">
-                  {o.pricePerUnit} {o.quote}
+                  {(Number(o.pricePerUnit) / 1e15).toFixed(3)} {o.quote}
                 </span>
                 <span className="text-muted-foreground">#{o.offerId}</span>
               </div>
@@ -205,54 +371,41 @@ export default function MarketplacePage() {
             </div>
             <div className="flex-1 space-y-4 overflow-y-auto p-6">
               <div>
-                <p className="mb-2 text-sm font-medium">Eligibility (buyer)</p>
+                <p className="mb-2 text-sm font-medium">Eligibility (connected wallet)</p>
                 <EligibilityPill
-                  chain={selected.chain ?? 'base'}
+                  chain="monad-testnet"
                   atoken={selected.atokenAddress ?? ''}
-                  address={buyer || undefined}
+                  address={address}
                 />
               </div>
               <div className="rounded-2xl border p-4">
                 <p className="text-sm font-medium">Trade panel</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  <code>POST /market/take</code> → <code>POST /verify_apass</code> before settle.
+                  <code>POST /market/take</code> → <code>POST /verify_apass</code> → MetaMask signs{' '}
+                  <code>approve</code> + <code>takeOffer</code>.
                 </p>
-                <label className="mt-3 block text-xs text-muted-foreground">
-                  Buyer persona
-                  <select
-                    className="mt-1 w-full rounded-xl border px-3 py-2 text-sm text-foreground"
-                    value={buyerOverride}
-                    onChange={(e) => setBuyerOverride(e.target.value)}
-                  >
-                    {DEMO_BUYERS.map((b) => (
-                      <option key={b.addr} value={b.addr}>
-                        {b.label}
-                      </option>
-                    ))}
-                    {address && (
-                      <option value={address}>Connected wallet</option>
-                    )}
-                  </select>
-                </label>
+                {!address && (
+                  <p className="mt-2 text-xs text-amber-600">Connect your wallet to trade.</p>
+                )}
                 <input
                   type="number"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
                   placeholder="Amount"
-                  className="mt-2 w-full rounded-xl border px-3 py-2 text-sm"
+                  className="mt-3 w-full rounded-xl border px-3 py-2 text-sm"
                 />
                 {matchingOffer && (
                   <p className="mt-2 text-xs text-muted-foreground">
-                    Offer #{matchingOffer.offerId} @ {matchingOffer.pricePerUnit}{' '}
+                    Offer #{matchingOffer.offerId} @ {(Number(matchingOffer.pricePerUnit) / 1e15).toFixed(3)}{' '}
                     {matchingOffer.quote}
                   </p>
                 )}
                 <Button
                   className="mt-3 w-full"
-                  disabled={!buyer || take.isPending}
+                  disabled={!address || take.isPending}
                   onClick={() => take.mutate()}
                 >
-                  {take.isPending ? 'Checking A-Pass…' : 'Execute trade'}
+                  {take.isPending ? stepLabel : 'Execute trade'}
                 </Button>
               </div>
             </div>
@@ -260,5 +413,13 @@ export default function MarketplacePage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function MarketplacePage() {
+  return (
+    <Suspense fallback={<LoadingBlock rows={3} />}>
+      <MarketplaceInner />
+    </Suspense>
   );
 }

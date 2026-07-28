@@ -1,7 +1,7 @@
 'use client';
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { endpoints } from '@/lib/api';
 import { addressUrl, extractOnchainLinks, MONAD_CONTRACTS, MONAD_EXPLORER, txUrl } from '@/lib/explorer';
@@ -34,7 +34,6 @@ const PERSONAS = [
   },
 ] as const;
 
-const DEMO_ATOKEN = '0xATOKREALESTATE010000000000000000000001';
 
 type FeedRow = {
   t: number;
@@ -53,6 +52,10 @@ type OnchainUpdate = {
   skipped?: boolean;
   reason?: string;
 };
+
+// CVA token deployed by provision.mjs on Monad testnet
+// Update this if you re-run provision.mjs and get a new token address
+const DEMO_ATOKEN = process.env.NEXT_PUBLIC_DEMO_ATOKEN ?? '0xATOKREALESTATE010000000000000000000001';
 
 export default function CompliancePage() {
   const qc = useQueryClient();
@@ -123,7 +126,7 @@ export default function CompliancePage() {
   const simulate = useMutation({
     mutationFn: async () => {
       const r = await endpoints.simulate({
-        chain: 'base',
+        chain: 'monad-testnet',
         atoken: DEMO_ATOKEN,
         address: persona.wallet,
       });
@@ -140,7 +143,7 @@ export default function CompliancePage() {
     mutationFn: async (status: '1' | '2') => {
       const r = await endpoints.updateStatus({
         status,
-        wallet: { chain: 'base', address: PERSONAS[3].wallet },
+        wallet: { chain: 'monad-testnet', address: PERSONAS[3].wallet },
         blacklistReason: status === '2' ? 'demo freeze' : undefined,
       });
       return {
@@ -176,6 +179,46 @@ export default function CompliancePage() {
       setPersona(PERSONAS[3]);
     },
   });
+
+  // Derive 24-hour allowed-vs-blocked buckets from activity feed for the chart
+  const chartBuckets = useMemo(() => {
+    const now = Date.now();
+    const BUCKETS = 12; // 2-hour buckets over 24h
+    const BUCKET_MS = (24 * 60 * 60 * 1000) / BUCKETS;
+    const allowed = new Array<number>(BUCKETS).fill(0);
+    const blocked = new Array<number>(BUCKETS).fill(0);
+    for (const row of feed) {
+      const age = now - row.t;
+      if (age > 24 * 60 * 60 * 1000) continue;
+      const idx = Math.min(BUCKETS - 1, Math.floor(age / BUCKET_MS));
+      const bucket = BUCKETS - 1 - idx; // left = oldest, right = newest
+      if (row.ok) allowed[bucket]++;
+      else blocked[bucket]++;
+    }
+    return { allowed, blocked, labels: Array.from({ length: BUCKETS }, (_, i) => {
+      const h = new Date(now - (BUCKETS - 1 - i) * BUCKET_MS).getHours();
+      return `${h}:00`;
+    })};
+  }, [feed]);
+
+  // Travel rule log: transfer/withdraw events from activity feed
+  const travelLogs = useMemo(() => {
+    if (!activity.data) return [];
+    return activity.data
+      .filter((ev) =>
+        ['TransferCheck', 'TransferChecked', 'TravelRuleExport'].includes(ev.kind),
+      )
+      .slice(0, 20)
+      .map((ev) => ({
+        kind: ev.kind,
+        txHash: ev.txHash,
+        wallet: (ev.payload?.wallet ?? ev.payload?.from ?? '') as string,
+        code: ev.payload?.code as number | undefined,
+        createdAt: ev.createdAt,
+      }));
+  }, [activity.data]);
+
+  const [auditPending, setAuditPending] = useState(false);
 
   const healthData = health.data?.data as
     | {
@@ -414,25 +457,203 @@ export default function CompliancePage() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Travel Rule</CardTitle>
+              <CardTitle className="text-base">Allowed vs Blocked (24h)</CardTitle>
+              <p className="text-xs text-muted-foreground">
+                verify_apass outcomes from live activity feed — 2-hour buckets.
+              </p>
             </CardHeader>
             <CardContent>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={async () => {
-                  const r = await endpoints.travelRule({
-                    chain: 'base',
-                    txHash: '0xdemo',
-                  });
-                  toast.success(
-                    `Report: ${(r.data as { fileName?: string })?.fileName ?? 'ok'}`,
-                  );
-                  qc.invalidateQueries({ queryKey: ['compliance-activity'] });
-                }}
-              >
-                Download sample PDF
-              </Button>
+              {(() => {
+                const { allowed, blocked, labels } = chartBuckets;
+                const maxVal = Math.max(1, ...allowed.map((a, i) => a + blocked[i]));
+                const W = 480;
+                const H = 120;
+                const PAD = { top: 8, right: 8, bottom: 24, left: 28 };
+                const chartW = W - PAD.left - PAD.right;
+                const chartH = H - PAD.top - PAD.bottom;
+                const barW = Math.floor(chartW / labels.length) - 2;
+                return (
+                  <svg
+                    viewBox={`0 0 ${W} ${H}`}
+                    className="w-full"
+                    aria-label="Allowed vs blocked compliance chart"
+                  >
+                    {/* Y-axis gridlines */}
+                    {[0, 0.5, 1].map((frac) => {
+                      const y = PAD.top + chartH * (1 - frac);
+                      return (
+                        <g key={frac}>
+                          <line
+                            x1={PAD.left}
+                            x2={PAD.left + chartW}
+                            y1={y}
+                            y2={y}
+                            stroke="#e2e8f0"
+                            strokeWidth={1}
+                          />
+                          <text
+                            x={PAD.left - 4}
+                            y={y + 4}
+                            textAnchor="end"
+                            fontSize={9}
+                            fill="#94a3b8"
+                          >
+                            {Math.round(maxVal * frac)}
+                          </text>
+                        </g>
+                      );
+                    })}
+                    {/* Stacked bars */}
+                    {labels.map((label, i) => {
+                      const x = PAD.left + i * (chartW / labels.length) + 1;
+                      const totalH = ((allowed[i] + blocked[i]) / maxVal) * chartH;
+                      const allowedH = (allowed[i] / maxVal) * chartH;
+                      const blockedH = totalH - allowedH;
+                      const baseY = PAD.top + chartH;
+                      return (
+                        <g key={label}>
+                          {/* blocked (red) on top */}
+                          {blockedH > 0 && (
+                            <rect
+                              x={x}
+                              y={baseY - totalH}
+                              width={barW}
+                              height={blockedH}
+                              fill="#fca5a5"
+                              rx={2}
+                            />
+                          )}
+                          {/* allowed (teal) on bottom */}
+                          {allowedH > 0 && (
+                            <rect
+                              x={x}
+                              y={baseY - allowedH}
+                              width={barW}
+                              height={allowedH}
+                              fill="#2dd4bf"
+                              rx={2}
+                            />
+                          )}
+                          {/* empty bar placeholder */}
+                          {totalH === 0 && (
+                            <rect
+                              x={x}
+                              y={baseY - 2}
+                              width={barW}
+                              height={2}
+                              fill="#e2e8f0"
+                              rx={1}
+                            />
+                          )}
+                          {/* x-axis label every 3 buckets */}
+                          {i % 3 === 0 && (
+                            <text
+                              x={x + barW / 2}
+                              y={H - 4}
+                              textAnchor="middle"
+                              fontSize={8}
+                              fill="#94a3b8"
+                            >
+                              {label}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    })}
+                    {/* Legend */}
+                    <rect x={PAD.left} y={PAD.top} width={8} height={8} fill="#2dd4bf" rx={1} />
+                    <text x={PAD.left + 11} y={PAD.top + 7} fontSize={9} fill="#475569">
+                      Allowed
+                    </text>
+                    <rect x={PAD.left + 58} y={PAD.top} width={8} height={8} fill="#fca5a5" rx={1} />
+                    <text x={PAD.left + 71} y={PAD.top + 7} fontSize={9} fill="#475569">
+                      Blocked
+                    </text>
+                  </svg>
+                );
+              })()}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-base">Travel Rule Logs</CardTitle>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={auditPending}
+                  onClick={async () => {
+                    setAuditPending(true);
+                    try {
+                      const r = await endpoints.travelRule({
+                        chain: 'monad-testnet',
+                        txHash: '0xaudit',
+                      });
+                      toast.success(
+                        `Audit report: ${(r.data as { fileName?: string })?.fileName ?? 'generated'}`,
+                      );
+                      qc.invalidateQueries({ queryKey: ['compliance-activity'] });
+                    } finally {
+                      setAuditPending(false);
+                    }
+                  }}
+                >
+                  {auditPending ? 'Generating…' : 'Generate Institutional Audit Report'}
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Recent transfer/withdraw events — download per-tx Travel Rule PDF.
+              </p>
+            </CardHeader>
+            <CardContent>
+              {travelLogs.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No transfer events yet — simulate a transfer or run a trade.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  {travelLogs.map((log) => (
+                    <div
+                      key={log.txHash + log.createdAt}
+                      className="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-medium">{log.kind}</div>
+                        <div className="flex items-center gap-2 text-muted-foreground">
+                          {log.txHash && <TxLink hash={log.txHash} />}
+                          {log.code != null && (
+                            <span
+                              className={
+                                log.code === 4 ? 'text-emerald-700' : 'text-rose-700'
+                              }
+                            >
+                              code={log.code}
+                            </span>
+                          )}
+                          <span>{new Date(log.createdAt).toLocaleTimeString()}</span>
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="shrink-0 text-xs"
+                        onClick={async () => {
+                          const r = await endpoints.travelRule({
+                            chain: 'monad-testnet',
+                            txHash: log.txHash ?? '0xdemo',
+                          });
+                          toast.success(
+                            `PDF: ${(r.data as { fileName?: string })?.fileName ?? log.txHash}`,
+                          );
+                        }}
+                      >
+                        Download PDF
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         </div>

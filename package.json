@@ -12,8 +12,9 @@
     "dev:api": "pnpm --filter @cleanace/api dev",
     "build": "pnpm --filter './packages/*' build && pnpm --filter './apps/*' build",
     "test": "pnpm --filter @cleanace/cleanverse test && pnpm --filter @cleanace/contracts test",
-    "test:e2e": "pnpm --filter @cleanace/web test:e2e",
+    "test:e2e": "node scripts/e2e-smoke.mjs",
     "smoke": "node scripts/smoke-sandbox.mjs",
+    "provision": "node scripts/provision.mjs",
     "db:migrate": "pnpm --filter @cleanace/api exec prisma migrate dev",
     "db:generate": "pnpm --filter @cleanace/api exec prisma generate",
     "seed": "pnpm --filter @cleanace/api seed"

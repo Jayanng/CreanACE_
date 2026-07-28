@@ -48,6 +48,12 @@ export const endpoints = {
     api('/apass/update', { method: 'POST', body: JSON.stringify(body) }),
   launchAToken: (body: unknown) =>
     api('/atoken/launch', { method: 'POST', body: JSON.stringify(body) }),
+  launchWrappedAToken: (body: unknown) =>
+    api('/atoken/launch_wrapped', { method: 'POST', body: JSON.stringify(body) }),
+  registerAToken: (body: unknown) =>
+    api('/atoken/register', { method: 'POST', body: JSON.stringify(body) }),
+  registerWrappedAToken: (body: unknown) =>
+    api('/atoken/register_wrapped', { method: 'POST', body: JSON.stringify(body) }),
   applyStatus: (requestId: string) => api(`/atoken/apply/${requestId}`),
   myATokens: () => api('/atoken/mine'),
   aTokenRules: (chain: string, atoken: string) =>
@@ -76,4 +82,16 @@ export const endpoints = {
   }) => api('/compliance/transfer', { method: 'POST', body: JSON.stringify(body) }),
   travelRule: (body: { chain: string; txHash: string }) =>
     api('/compliance/report', { method: 'POST', body: JSON.stringify(body) }),
+  rampQuote: (body: {
+    buyOrSell: 'BUY' | 'SELL';
+    fiatCurrency: string;
+    cryptoCurrency: string;
+    amount: string | number;
+    chain: string;
+    wallet: string;
+    paymentMethod?: string;
+  }) => api('/ramp/quote', { method: 'POST', body: JSON.stringify(body) }),
+  rampWidget: (body: { quoteToken: string }) =>
+    api('/ramp/widget', { method: 'POST', body: JSON.stringify(body) }),
+  rampOrder: (orderId: string) => api(`/ramp/order/${orderId}`),
 };

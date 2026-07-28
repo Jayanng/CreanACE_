@@ -2,7 +2,8 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { useAccount } from 'wagmi';
+import { useAccount, useWriteContract } from 'wagmi';
+import { parseUnits } from 'viem';
 import { toast } from 'sonner';
 import Link from 'next/link';
 import { endpoints } from '@/lib/api';
@@ -11,6 +12,7 @@ import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/components/page-header';
 import { EmptyState, LoadingBlock } from '@/components/loading-block';
 import { TxLink } from '@/components/ui/tx-link';
+import { useInstitutionRole } from '@/components/role-picker';
 
 type Holding = {
   symbol: string;
@@ -22,12 +24,18 @@ type Holding = {
   valueUsd: string;
 };
 
-const DEMO_RECIPIENTS = [
-  { label: 'Accredited (pass)', addr: '0xACCR000000000000000000000000000000000001' },
-  { label: 'No A-Pass (fail)', addr: '0xNONE000000000000000000000000000000000002' },
-  { label: 'Under-tier (fail)', addr: '0xUTIER00000000000000000000000000000000004' },
-  { label: 'Frozen persona', addr: '0xREVO000000000000000000000000000000000003' },
-];
+const ERC20_TRANSFER_ABI = [
+  {
+    name: 'transfer',
+    type: 'function' as const,
+    stateMutability: 'nonpayable' as const,
+    inputs: [
+      { name: 'to', type: 'address' as const },
+      { name: 'amount', type: 'uint256' as const },
+    ],
+    outputs: [{ name: '', type: 'bool' as const }],
+  },
+] as const;
 
 function fmtBalance(raw: string, decimals: number) {
   const n = Number(raw) / 10 ** decimals;
@@ -38,22 +46,28 @@ export default function PortfolioPage() {
   const { address } = useAccount();
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Holding | null>(null);
-  const [to, setTo] = useState(DEMO_RECIPIENTS[0].addr);
+  const [to, setTo] = useState('');
   const [amount, setAmount] = useState('10');
+  const { writeContractAsync } = useWriteContract();
+  const { role } = useInstitutionRole();
 
-  // Demo wallet for holdings so judges always see depth without connecting
-  const viewAddr = address ?? '0xACCR000000000000000000000000000000000001';
+  // Fiat off-ramp ("Cash out") — gated to Issue Member role
+  const [cashOut, setCashOut] = useState<Holding | null>(null);
+  const [cashAmount, setCashAmount] = useState('100');
+  const [widgetUrl, setWidgetUrl] = useState<string | null>(null);
 
   const portfolio = useQuery({
-    queryKey: ['portfolio', viewAddr],
+    queryKey: ['portfolio', address],
     queryFn: async () => {
-      const r = await endpoints.portfolio(viewAddr);
+      if (!address) return { address: null, totalValueUsd: '0', holdings: [] };
+      const r = await endpoints.portfolio(address);
       return r.data as {
         address: string | null;
         totalValueUsd: string;
         holdings: Holding[];
       };
     },
+    enabled: !!address,
   });
 
   const holdings = portfolio.data?.holdings ?? [];
@@ -62,23 +76,81 @@ export default function PortfolioPage() {
   const transfer = useMutation({
     mutationFn: async () => {
       if (!selected) throw new Error('Select a holding');
+      if (!address) throw new Error('Connect your wallet');
+      if (!to || !/^0x[0-9a-fA-F]{40}$/.test(to)) throw new Error('Enter a valid recipient address');
+
+      // Pre-check: verify_apass for both from and to
       const r = await endpoints.transfer({
-        chain: selected.chain,
+        chain: 'monad-testnet',
         atoken: selected.tokenAddr,
-        from: viewAddr,
+        from: address,
         to,
         amount: String(Math.floor(Number(amount) * 10 ** selected.decimals)),
       });
       if (r.code !== '0000') {
-        throw new Error(r.message ?? 'Transfer blocked by compliance');
+        throw new Error((r as { message?: string }).message ?? 'Transfer blocked by compliance');
       }
-      return r.data as { verdict?: { code: number } };
+
+      // Wallet signs the actual on-chain transfer
+      const txHash = await writeContractAsync({
+        address: selected.tokenAddr as `0x${string}`,
+        abi: ERC20_TRANSFER_ABI,
+        functionName: 'transfer',
+        args: [
+          to as `0x${string}`,
+          parseUnits(amount, selected.decimals),
+        ],
+      });
+
+      return { txHash, toVerdict: (r.data as { toVerdict?: { code: number } })?.toVerdict };
     },
     onSuccess: (data) => {
-      toast.success(`Transfer allowed — verify_apass code ${data.verdict?.code ?? 4}`);
+      toast.success(`Transfer submitted — verify_apass code ${data.toVerdict?.code ?? 4}`, {
+        description: (
+          <span>
+            <TxLink hash={data.txHash} label="View tx" />
+          </span>
+        ) as unknown as string,
+      });
+      qc.invalidateQueries({ queryKey: ['portfolio', address] });
       qc.invalidateQueries({ queryKey: ['compliance-activity'] });
     },
     onError: (e: Error) => toast.error(e.message),
+  });
+
+  const ramp = useMutation({
+    mutationFn: async () => {
+      if (!cashOut) throw new Error('Select a holding');
+      if (!address) throw new Error('Connect your wallet');
+      if (role !== 'issue_member') throw new Error('Cash-out requires Issue Member role');
+
+      // Step 1: get quote (binds amount to quoteToken)
+      const quoteRes = await endpoints.rampQuote({
+        buyOrSell: 'SELL',
+        fiatCurrency: 'USD',
+        cryptoCurrency: cashOut.symbol,
+        amount: cashAmount,
+        chain: 'monad-testnet',
+        wallet: address,
+      });
+      const quote = quoteRes.data as { quoteToken: string };
+      if (!quote.quoteToken) throw new Error('No ramp quote returned');
+
+      // Step 2: create widget URL (amounts pre-bound via quoteToken)
+      const widgetRes = await endpoints.rampWidget({ quoteToken: quote.quoteToken });
+      const widgetData = widgetRes.data as { widgetUrl?: string };
+      if (!widgetData.widgetUrl) throw new Error('No widget URL returned');
+
+      setWidgetUrl(widgetData.widgetUrl);
+      return widgetData.widgetUrl;
+    },
+    onSuccess: (url) => {
+      toast.success('Ramp widget ready — complete purchase in iframe.');
+    },
+    onError: (e: Error) => {
+      toast.error(e.message);
+      setCashOut(null);
+    },
   });
 
   return (
@@ -88,7 +160,7 @@ export default function PortfolioPage() {
         description={
           <>
             Holdings with compliance-gated transfers (
-            <code className="text-xs">POST /verify_apass</code> on recipient).
+            <code className="text-xs">POST /verify_apass</code> on recipient, then wallet signs).
           </>
         }
         action={
@@ -117,15 +189,19 @@ export default function PortfolioPage() {
       <Card>
         <CardHeader>
           <CardTitle>Holdings</CardTitle>
-          <p className="font-mono text-xs text-muted-foreground">{viewAddr}</p>
-          {!address && (
-            <p className="text-xs text-muted-foreground">
-              Showing demo ACCR persona — connect a wallet to override.
-            </p>
+          {address ? (
+            <p className="font-mono text-xs text-muted-foreground">{address}</p>
+          ) : (
+            <p className="text-xs text-amber-600">Connect your wallet to see holdings.</p>
           )}
         </CardHeader>
         <CardContent>
-          {portfolio.isLoading ? (
+          {!address ? (
+            <EmptyState
+              title="Wallet not connected"
+              body="Connect MetaMask to view your A-Token holdings."
+            />
+          ) : portfolio.isLoading ? (
             <LoadingBlock rows={2} />
           ) : holdings.length === 0 ? (
             <EmptyState
@@ -148,20 +224,35 @@ export default function PortfolioPage() {
                     selected?.tokenAddr === h.tokenAddr ? 'border-teal-300 bg-teal-50/40' : ''
                   }`}
                 >
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="font-medium">{h.name}</div>
                     <div className="mt-0.5 flex items-center gap-2 font-mono text-xs text-muted-foreground">
                       <span>{h.symbol}</span>
                       <TxLink address={h.tokenAddr} />
                     </div>
                   </div>
-                  <div className="text-right">
-                    <div className="font-semibold">
-                      {fmtBalance(h.balance, h.decimals)} {h.symbol}
+                  <div className="flex items-center gap-3">
+                    <div className="text-right">
+                      <div className="font-semibold">
+                        {fmtBalance(h.balance, h.decimals)} {h.symbol}
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        ${Number(h.valueUsd).toLocaleString()}
+                      </div>
                     </div>
-                    <div className="text-xs text-muted-foreground">
-                      ${Number(h.valueUsd).toLocaleString()}
-                    </div>
+                    {role === 'issue_member' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCashOut(h);
+                          setWidgetUrl(null);
+                        }}
+                      >
+                        Cash out
+                      </Button>
+                    )}
                   </div>
                 </button>
               ))}
@@ -177,22 +268,18 @@ export default function PortfolioPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             <p className="text-xs text-muted-foreground">
-              Recipient is checked with <code>verify_apass</code>. Try NONE or Under-tier to see
-              FAIL codes (depth of integration).
+              Recipient is checked with <code>verify_apass</code> first. If eligible, MetaMask
+              signs the on-chain transfer.
             </p>
             <label className="block text-sm">
-              Recipient persona
-              <select
-                className="mt-1 w-full rounded-xl border px-3 py-2"
+              Recipient address
+              <input
+                type="text"
+                className="mt-1 w-full rounded-xl border px-3 py-2 font-mono text-xs"
+                placeholder="0x…"
                 value={to}
                 onChange={(e) => setTo(e.target.value)}
-              >
-                {DEMO_RECIPIENTS.map((r) => (
-                  <option key={r.addr} value={r.addr}>
-                    {r.label}
-                  </option>
-                ))}
-              </select>
+              />
             </label>
             <input
               type="number"
@@ -202,10 +289,77 @@ export default function PortfolioPage() {
               placeholder="Amount"
             />
             <Button disabled={transfer.isPending} onClick={() => transfer.mutate()}>
-              {transfer.isPending ? 'Checking compliance…' : 'Send (compliance check)'}
+              {transfer.isPending ? 'Checking compliance…' : 'Send (compliance check + sign)'}
             </Button>
           </CardContent>
         </Card>
+      )}
+
+      {cashOut && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <Card className="w-full max-w-2xl">
+            <CardHeader>
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-base">Cash Out · {cashOut.symbol}</CardTitle>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setCashOut(null);
+                    setWidgetUrl(null);
+                  }}
+                >
+                  Close
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {role !== 'issue_member' && (
+                <p className="rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                  Fiat off-ramp (SELL side) is gated to <strong>Issue Member</strong> role. Switch
+                  your institution role to access this feature.
+                </p>
+              )}
+              {!widgetUrl ? (
+                <>
+                  <p className="text-xs text-muted-foreground">
+                    Sell A-Tokens for fiat via Cleanverse Ramp. Step 1: quote (binds amount to
+                    quoteToken). Step 2: widget URL (embedded iframe, amounts pre-bound).
+                  </p>
+                  <label className="block text-sm">
+                    Amount ({cashOut.symbol})
+                    <input
+                      type="number"
+                      value={cashAmount}
+                      onChange={(e) => setCashAmount(e.target.value)}
+                      className="mt-1 w-full rounded-xl border px-3 py-2"
+                      placeholder="100"
+                    />
+                  </label>
+                  <Button
+                    disabled={ramp.isPending || role !== 'issue_member'}
+                    onClick={() => ramp.mutate()}
+                    className="w-full"
+                  >
+                    {ramp.isPending ? 'Fetching quote…' : 'Get Ramp Widget'}
+                  </Button>
+                </>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-xs text-muted-foreground">
+                    Complete the off-ramp in the iframe below. Amounts are pre-bound via quoteToken.
+                  </p>
+                  <iframe
+                    src={widgetUrl}
+                    className="h-[500px] w-full rounded-xl border"
+                    title="Cleanverse Ramp Widget"
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                  />
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
       )}
     </div>
   );

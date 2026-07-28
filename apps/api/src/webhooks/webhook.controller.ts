@@ -47,8 +47,9 @@ export class WebhookController {
       (typeof body === 'string' ? body : JSON.stringify(body));
 
     const ok = this.cv.client.verifyAtokenApplyWebhookSignature(raw, signature ?? '');
-    // allow mock-ok signature in mock mode for local testing
-    if (!ok && signature !== 'mock-ok' && this.cv.mode === 'live') {
+    // allow mock-ok bypass only in non-live (mock/sandbox) mode
+    const mockBypass = this.cv.mode !== 'live' && signature === 'mock-ok';
+    if (!ok && !mockBypass) {
       throw new UnauthorizedException('invalid signature');
     }
 

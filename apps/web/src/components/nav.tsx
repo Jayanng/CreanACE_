@@ -7,7 +7,6 @@ import { useQuery } from '@tanstack/react-query';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { endpoints } from '@/lib/api';
-import { RolePicker } from '@/components/role-picker';
 
 const links = [
   { href: '/', label: 'Home' },
@@ -73,8 +72,6 @@ export function Nav() {
               {health.data?.data?.indexer?.enabled ? ' · idx' : ''}
             </span>
           )}
-
-          <RolePicker compact />
 
           {isConnected ? (
             <div className="flex items-center gap-2">

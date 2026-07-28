@@ -2,27 +2,7 @@ import { Body, Controller, Get, Post } from '@nestjs/common';
 import { CleanverseService } from '../cleanverse/cleanverse.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventsGateway } from '../events/events.gateway';
-
-const DEMO_OFFERS = [
-  {
-    offerId: 1001,
-    tokenAddr: '0xATOKREALESTATE010000000000000000000001',
-    seller: '0xACCR000000000000000000000000000000000001',
-    amount: '1000000000',
-    pricePerUnit: '1.05',
-    quote: 'USDC',
-    active: true,
-  },
-  {
-    offerId: 1002,
-    tokenAddr: '0xATOKINVOICE01000000000000000000000002',
-    seller: '0xACCR000000000000000000000000000000000001',
-    amount: '500000000',
-    pricePerUnit: '0.98',
-    quote: 'USDC',
-    active: true,
-  },
-];
+import { ChainService } from '../chain/chain.service';
 
 @Controller('market')
 export class MarketController {
@@ -30,6 +10,7 @@ export class MarketController {
     private readonly cv: CleanverseService,
     private readonly prisma: PrismaService,
     private readonly events: EventsGateway,
+    private readonly chain: ChainService,
   ) {}
 
   private async audit(
@@ -43,7 +24,9 @@ export class MarketController {
           kind,
           payload: { ...payload, allowed },
           blockNumber: 0,
-          txHash: `0xsim${Date.now().toString(16)}`,
+          // Off-chain compliance check (verify_apass) — no chain tx. On-chain
+          // settlement events carry real hashes via the indexer.
+          txHash: '',
         },
       });
     } catch {
@@ -78,21 +61,46 @@ export class MarketController {
 
   @Get('offers')
   async listOffers() {
-    try {
-      let items = await this.prisma.offer.findMany({ where: { active: true } });
-      if (items.length === 0) {
-        for (const o of DEMO_OFFERS) {
+    // Read live offers from SecondaryMarket contract; fall back to DB cache.
+    const chainOffers = await this.chain.activeOffers();
+    if (chainOffers.length > 0) {
+      // Sync to DB so the indexer / audit trail stays consistent.
+      for (const o of chainOffers) {
+        try {
           await this.prisma.offer.upsert({
             where: { offerId: o.offerId },
-            create: o,
-            update: { active: true },
+            create: {
+              offerId: o.offerId,
+              tokenAddr: o.token,
+              seller: o.seller,
+              amount: o.amount,
+              pricePerUnit: o.pricePerUnit,
+              quote: o.quote,
+              active: o.active,
+            },
+            update: { active: o.active },
           });
-        }
-        items = await this.prisma.offer.findMany({ where: { active: true } });
+        } catch { /* DB optional */ }
       }
+      // Resolve quote address → symbol for display.
+      const USDC = this.chain.addresses.MockUSDC.toLowerCase();
+      const items = chainOffers.map((o) => ({
+        offerId: o.offerId,
+        tokenAddr: o.token,
+        seller: o.seller,
+        amount: o.amount,
+        pricePerUnit: o.pricePerUnit,
+        quote: o.quote.toLowerCase() === USDC ? 'USDC' : o.quote,
+        active: o.active,
+      }));
+      return { code: '0000', data: items };
+    }
+    // Fallback: DB cache (populated by indexer or prior chain reads).
+    try {
+      const items = await this.prisma.offer.findMany({ where: { active: true } });
       return { code: '0000', data: items };
     } catch {
-      return { code: '0000', data: DEMO_OFFERS };
+      return { code: '0000', data: [] };
     }
   }
 
@@ -138,26 +146,30 @@ export class MarketController {
       tokenAddr?: string;
     },
   ) {
-    const chain = body.chain ?? 'base';
+    const chain = body.chain ?? 'monad-testnet';
     let tokenAddr = body.tokenAddr;
 
-    try {
-      if (body.offerId != null) {
+    // Resolve tokenAddr from on-chain offer if not supplied.
+    if (body.offerId != null && !tokenAddr) {
+      const chainOffers = await this.chain.activeOffers();
+      const match = chainOffers.find((o) => o.offerId === body.offerId);
+      if (match) tokenAddr = match.token;
+    }
+    if (!tokenAddr) {
+      try {
         const offer = await this.prisma.offer.findUnique({
           where: { offerId: body.offerId },
         });
         if (offer) tokenAddr = offer.tokenAddr;
-      }
-    } catch {
-      /* ignore */
+      } catch { /* ignore */ }
     }
 
     if (!tokenAddr) {
       return { code: '0001', message: 'tokenAddr or offerId required', data: null };
     }
 
-    // Pre-check buyer with the same Cooperate path as the EligibilityPill
-    // (POST /verify_apass). Nested data.code is the verdict, not outer envelope.
+    // Pre-check buyer eligibility (verify_apass). On-chain SecondaryMarket.takeOffer
+    // re-checks via ComplianceEngine when the browser wallet calls it.
     const verdict = await this.cv.client.verifyAPass(chain, tokenAddr, body.buyer);
     await this.audit(
       'MarketTake',
@@ -171,8 +183,7 @@ export class MarketController {
         message: verdict.message,
         magickLink: verdict.magickLink,
         layer: 'api+verify_apass',
-        note:
-          'On-chain SecondaryMarket.takeOffer re-checks via ComplianceEngine when called from a wallet',
+        note: 'Browser wallet calls SecondaryMarket.takeOffer; on-chain ComplianceEngine enforces final gate.',
       },
       verdict.code === 4,
     );
@@ -181,39 +192,22 @@ export class MarketController {
       return {
         code: '0002',
         message: verdict.message,
-        data: {
-          taken: false,
-          verdict,
-          reasonCode: verdict.code,
-          // 1 AToken not found · 2 No A-Pass · 3 Frozen/expired/under-tier · 4 OK
-        },
+        data: { taken: false, verdict, reasonCode: verdict.code },
       };
     }
 
-    // Soft settlement for demo speed; production uses SecondaryMarket.takeOffer
-    // with ERC-20 approvals. Offer book still gates on Cleanverse first.
-    try {
-      if (body.offerId != null) {
-        await this.prisma.offer.update({
-          where: { offerId: body.offerId },
-          data: { active: false },
-        });
-      }
-    } catch {
-      /* ignore */
-    }
-
+    // Return the data the browser wallet needs to call SecondaryMarket.takeOffer.
     return {
       code: '0000',
       data: {
-        taken: true,
-        ...body,
+        eligible: true,
+        offerId: body.offerId,
         tokenAddr,
+        amount: body.amount,
         chain,
         verdict,
-        settlement: 'soft',
-        secondaryMarket: '0x76cD8D8B56231F01A311e87bF16E51fD19C4C782',
-        settledAt: new Date().toISOString(),
+        secondaryMarket: this.chain.addresses.SecondaryMarket,
+        mockUsdc: this.chain.addresses.MockUSDC,
       },
     };
   }

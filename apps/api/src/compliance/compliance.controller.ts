@@ -1,7 +1,9 @@
 import { Body, Controller, Get, Post, Query } from '@nestjs/common';
+import { formatUnits } from 'viem';
 import { CleanverseService } from '../cleanverse/cleanverse.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventsGateway } from '../events/events.gateway';
+import { ChainService } from '../chain/chain.service';
 
 @Controller('compliance')
 export class ComplianceController {
@@ -9,6 +11,7 @@ export class ComplianceController {
     private readonly cv: CleanverseService,
     private readonly prisma: PrismaService,
     private readonly events: EventsGateway,
+    private readonly chain: ChainService,
   ) {}
 
   @Get('activity')
@@ -26,34 +29,84 @@ export class ComplianceController {
 
   @Get('portfolio')
   async portfolio(@Query('address') address?: string) {
-    // Demo holdings from seed A-Tokens (mock balances for judge narrative)
-    const holdings = [
-      {
-        symbol: 'ATOK-RE-01',
-        name: 'CleanACE Real Estate 01',
-        tokenAddr: '0xATOKREALESTATE010000000000000000000001',
-        chain: 'base',
-        balance: '250000000',
-        decimals: 6,
-        valueUsd: '262500',
-      },
-      {
-        symbol: 'ATOK-INV-01',
-        name: 'CleanACE Invoice 01',
-        tokenAddr: '0xATOKINVOICE01000000000000000000000002',
-        chain: 'base',
-        balance: '100000000',
-        decimals: 6,
-        valueUsd: '98000',
-      },
-    ];
+    if (!address || !/^0x[0-9a-fA-F]{40}$/.test(address)) {
+      return { code: '0000', data: { address: address ?? null, totalValueUsd: '0', holdings: [] } };
+    }
+
+    // Candidate tokens = every A-Token this deployment has issued on-chain.
+    let issued: { atokenAddress: string | null; tokenSymbol: string | null }[] = [];
+    try {
+      issued = await this.prisma.aTokenApply.findMany({
+        where: { applyStatus: 'ISSUED', atokenAddress: { not: null } },
+        select: { atokenAddress: true, tokenSymbol: true },
+      });
+    } catch {
+      /* DB optional — fall back to on-chain-only reads below */
+    }
+
+    // De-dup token addresses (multiple applies can point at one token).
+    const tokenAddrs = Array.from(
+      new Set(
+        issued
+          .map((r) => r.atokenAddress)
+          .filter((a): a is string => !!a && /^0x[0-9a-fA-F]{40}$/.test(a)),
+      ),
+    );
+
+    // Live market price signal (quote base units per token unit, scaled 1e18).
+    const priceByToken = new Map<string, bigint>();
+    try {
+      for (const o of await this.chain.activeOffers()) {
+        const k = o.token.toLowerCase();
+        if (!priceByToken.has(k)) priceByToken.set(k, BigInt(o.pricePerUnit));
+      }
+    } catch {
+      /* no market data → valueUsd stays 0 */
+    }
+
+    const QUOTE_DECIMALS = 6; // MockUSDC
+    const holdings: Array<{
+      symbol: string;
+      name: string;
+      tokenAddr: string;
+      chain: string;
+      balance: string;
+      decimals: number;
+      valueUsd: string;
+    }> = [];
+    let totalValueUsd = 0;
+
+    for (const token of tokenAddrs) {
+      const [bal, meta] = await Promise.all([
+        this.chain.balanceOf(token, address),
+        this.chain.tokenMeta(token),
+      ]);
+      if (bal === 0n) continue; // only real, non-zero holdings
+      const decimals = meta?.decimals ?? 6;
+
+      // valueUsd = balance * pricePerUnit / 1e18, expressed in quote decimals.
+      const price = priceByToken.get(token.toLowerCase());
+      let valueUsd = '0';
+      if (price) {
+        const valueBase = (bal * price) / 10n ** 18n;
+        valueUsd = formatUnits(valueBase, QUOTE_DECIMALS);
+        totalValueUsd += Number(valueUsd);
+      }
+
+      holdings.push({
+        symbol: meta?.symbol ?? 'CVA',
+        name: meta?.name ?? 'CleanACE A-Token',
+        tokenAddr: token,
+        chain: 'monad-testnet',
+        balance: bal.toString(),
+        decimals,
+        valueUsd,
+      });
+    }
+
     return {
       code: '0000',
-      data: {
-        address: address ?? null,
-        totalValueUsd: '360500',
-        holdings: address ? holdings : [],
-      },
+      data: { address, totalValueUsd: String(totalValueUsd), holdings },
     };
   }
 
@@ -76,7 +129,8 @@ export class ComplianceController {
     ]);
     const allowed = toVerdict.code === 4 && fromVerdict.code === 4;
     const blocking = toVerdict.code !== 4 ? toVerdict : fromVerdict;
-    const txHash = `0xtx${Date.now().toString(16)}`;
+    // Pre-check only — actual transfer is signed by the browser wallet.
+    // Real tx hash arrives via the chain indexer after the wallet submits.
     try {
       await this.prisma.auditEvent.create({
         data: {
@@ -89,20 +143,7 @@ export class ComplianceController {
             layer: 'api+verify_apass',
           },
           blockNumber: 0,
-          txHash,
-        },
-      });
-      await this.prisma.transfer.create({
-        data: {
-          txHash,
-          chain: body.chain,
-          tokenAddr: body.atoken,
-          fromAddr: body.from,
-          toAddr: body.to,
-          amount: body.amount,
-          allowed,
-          reason: allowed ? null : blocking.message,
-          blockNumber: 0,
+          txHash: '',
         },
       });
     } catch {
@@ -130,7 +171,9 @@ export class ComplianceController {
         allowed: true,
         toVerdict,
         fromVerdict,
-        settledAt: new Date().toISOString(),
+        // Return contract info so the browser wallet can call transfer directly.
+        tokenAddr: body.atoken,
+        chain: body.chain,
       },
     };
   }

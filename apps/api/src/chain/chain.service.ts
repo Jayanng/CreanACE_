@@ -19,6 +19,8 @@ import { defineChain } from 'viem';
 import {
   ATokenFactoryAbi,
   ATokenRegistryAbi,
+  CompliantRWATokenAbi,
+  SecondaryMarketAbi,
   monadTestnetDeployments,
 } from '@cleanace/shared';
 import type { ComplianceRule } from '@cleanace/cleanverse';
@@ -210,6 +212,125 @@ export class ChainService implements OnModuleInit {
 
   get signerAddress(): Address | null {
     return this.account?.address ?? null;
+  }
+
+  // ── On-chain reads (no signer required, only publicClient) ──────────────
+
+  /** ERC-20 metadata for a CompliantRWAToken / MockUSDC. Null if unreadable. */
+  async tokenMeta(
+    token: string,
+  ): Promise<{ name: string; symbol: string; decimals: number } | null> {
+    if (!this.publicClient) return null;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(token)) return null;
+    const address = getAddress(token);
+    try {
+      const [name, symbol, decimals] = await Promise.all([
+        this.publicClient.readContract({
+          address,
+          abi: CompliantRWATokenAbi,
+          functionName: 'name',
+        }) as Promise<string>,
+        this.publicClient.readContract({
+          address,
+          abi: CompliantRWATokenAbi,
+          functionName: 'symbol',
+        }) as Promise<string>,
+        this.publicClient.readContract({
+          address,
+          abi: CompliantRWATokenAbi,
+          functionName: 'decimals',
+        }) as Promise<number>,
+      ]);
+      return { name, symbol, decimals: Number(decimals) };
+    } catch (e) {
+      this.log.warn(`tokenMeta(${token}) failed: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
+  /** Raw ERC-20 balance (base units) for a holder. 0n if unreadable. */
+  async balanceOf(token: string, holder: string): Promise<bigint> {
+    if (!this.publicClient) return 0n;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(token)) return 0n;
+    const chainHolder = toChainAddress(holder);
+    try {
+      const bal = await this.publicClient.readContract({
+        address: getAddress(token),
+        abi: CompliantRWATokenAbi,
+        functionName: 'balanceOf',
+        args: [chainHolder],
+      });
+      return bal as bigint;
+    } catch (e) {
+      this.log.warn(`balanceOf(${token}, ${holder}) failed: ${(e as Error).message}`);
+      return 0n;
+    }
+  }
+
+  /** Current chain tip block number. 0 if chain unreachable. */
+  async currentBlock(): Promise<number> {
+    if (!this.publicClient) return 0;
+    try {
+      return Number(await this.publicClient.getBlockNumber());
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Read every active offer from SecondaryMarket (ids 1..nextOfferId-1) in parallel. */
+  async activeOffers(): Promise<
+    Array<{
+      offerId: number;
+      seller: Address;
+      token: Address;
+      amount: string;
+      pricePerUnit: string;
+      quote: Address;
+      active: boolean;
+    }>
+  > {
+    if (!this.publicClient) return [];
+    try {
+      const next = (await this.publicClient.readContract({
+        address: this.addresses.SecondaryMarket as Address,
+        abi: SecondaryMarketAbi,
+        functionName: 'nextOfferId',
+      })) as bigint;
+
+      const ids = Array.from({ length: Number(next) - 1 }, (_, i) => BigInt(i + 1));
+      if (ids.length === 0) return [];
+
+      const results = await Promise.all(
+        ids.map((i) =>
+          (this.publicClient!.readContract({
+            address: this.addresses.SecondaryMarket as Address,
+            abi: SecondaryMarketAbi,
+            functionName: 'offers',
+            args: [i],
+          }) as Promise<readonly [Address, Address, bigint, bigint, Address, boolean]>).then(
+            (o) => ({ id: i, o }),
+          ),
+        ),
+      );
+
+      return results
+        .filter(({ o }) => o[5])
+        .map(({ id, o }) => {
+          const [seller, token, amount, pricePerUnit, quote, active] = o;
+          return {
+            offerId: Number(id),
+            seller,
+            token,
+            amount: amount.toString(),
+            pricePerUnit: pricePerUnit.toString(),
+            quote,
+            active,
+          };
+        });
+    } catch (e) {
+      this.log.warn(`activeOffers read failed: ${(e as Error).message}`);
+      return [];
+    }
   }
 
   rememberLaunch(meta: LaunchMintMeta) {

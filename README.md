@@ -51,12 +51,14 @@ Success metric: every take/transfer either settles with code **4** or fails with
 
 ## 5-minute judge demo path
 
+Connect MetaMask to Monad Testnet (chainId 10143) before starting.
+
 | # | Where | What to show |
 |---|--------|--------------|
-| 1 | `/compliance` | Simulate **Under-Tier** → code **3**. Freeze **REVO** → MonadVision tx. |
-| 2 | `/issuer` | Launch A-Token → `requestId` → **ISSUED** → mint/bind + token link. |
-| 3 | `/marketplace` | Take as accredited → pass; as NONE → code **2**. |
-| 4 | `/portfolio` | Transfer to under-tier → FAIL; Travel Rule on Compliance. |
+| 1 | `/compliance` | Pick **Under-Tier** persona → Simulate → code **3**. Pick **Frozen/REVO** → Freeze A-Pass → MonadVision tx link appears. |
+| 2 | `/issuer` | Connect wallet → Issue New A-Token → watch `requestId` → **ISSUED** → on-chain mint tx + token address link. |
+| 3 | `/marketplace` | Select issued A-Token → Execute trade → `verify_apass` code **4** → MetaMask signs `approve` (step 1/2) then `takeOffer` (step 2/2). |
+| 4 | `/portfolio` | Holdings load from live `balanceOf`. Enter under-tier address → Send → FAIL (code 2/3). Enter eligible address → MetaMask signs ERC-20 transfer. |
 
 ---
 
@@ -135,6 +137,7 @@ Redis is in compose for future use only — **not required** by the app today.
 pnpm install
 cp .env.example .env
 # Edit .env: DATABASE_URL + DIRECT_URL (Neon)
+# Required: NEXT_PUBLIC_DEMO_ATOKEN=<CVA address from provision.mjs>
 # Optional: .env.deploy with ATTESTOR/DEPLOYER keys for on-chain freeze+mint
 # Optional: .env.sandbox for Cleanverse live smoke
 
@@ -158,10 +161,28 @@ Healthz reports: `cleanverseMode`, `chainBridge`, `indexer` (last block), deploy
 
 | File | Purpose |
 |------|---------|
-| `.env` | App defaults: DB, Cleanverse mode, chain IDs, public URLs |
+| `.env` | App defaults: DB, Cleanverse mode, chain IDs, public URLs, `NEXT_PUBLIC_DEMO_ATOKEN` |
 | `apps/api/.env` | Same DB URLs for Prisma CLI (cwd = `apps/api`) |
 | `.env.deploy` | Monad `DEPLOYER_*` / `ATTESTOR_*` keys for chain bridge |
-| `.env.sandbox` | Cleanverse UAT keys for `pnpm smoke` (`CLEANVERSE_MODE=live`) |
+| `.env.sandbox` | Cleanverse UAT keys for `pnpm smoke`: `CLEANVERSE_API_ID`, `CLEANVERSE_API_KEY`, `CLEANVERSE_BASE_URL`, `DEMO_WALLET` (`CLEANVERSE_MODE=live`) |
+
+Key env vars:
+
+```env
+CLEANVERSE_MODE=mock                  # or live
+NEXT_PUBLIC_API_URL=http://localhost:3001
+NEXT_PUBLIC_CHAIN_ID=10143
+NEXT_PUBLIC_MONAD_RPC=https://testnet-rpc.monad.xyz
+NEXT_PUBLIC_DEMO_ATOKEN=0xE4ce4A50b21f03A80f9c23fC658E2038E220D1e2  # CVA from provision.mjs
+MONAD_RPC_URL=https://testnet-rpc.monad.xyz
+DEPLOYER_PRIVATE_KEY=0x...            # funded Monad key
+ATTESTOR_PRIVATE_KEY=0x...            # can equal DEPLOYER_PRIVATE_KEY
+DEPLOYER_ADDRESS=0x1752cF1A7321bCbD66Ace5eF00AC237C84F3Fe53
+ATTESTOR_ADDRESS=0x1752cF1A7321bCbD66Ace5eF00AC237C84F3Fe53
+DEMO_WALLET=0x4BEE15169fc3acC6408A0189E425D2cb45DD1f09
+```
+
+> `NEXT_PUBLIC_DEMO_ATOKEN` is baked in at build time. Re-run `pnpm --filter @cleanace/web build` after changing it.
 
 ### Contracts
 
@@ -180,12 +201,32 @@ pnpm abi:export          # → packages/shared/src/abis
 pnpm smoke
 ```
 
+### Demo provisioning
+
+Run once before a judge demo to seed a live A-Token, A-Pass, and market offer:
+
+```bash
+# API must be running (pnpm dev)
+node scripts/provision.mjs
+# Prints: NEXT_PUBLIC_DEMO_ATOKEN=0x...
+# Paste into .env, then:
+pnpm --filter @cleanace/web build
+```
+
+What it does: binds `DEMO_WALLET` A-Pass on Monad → launches A-Token → polls until ISSUED → on-chain mint → seeds one open offer on SecondaryMarket.
+
 ### Tests
 
 ```bash
-pnpm --filter @cleanace/cleanverse test   # 10 adapter tests
+pnpm --filter @cleanace/cleanverse test   # 10/10 adapter tests ✓
+pnpm --filter @cleanace/api exec tsc --noEmit  # 0 errors ✓
+pnpm --filter @cleanace/web build         # next build clean ✓
 pnpm --filter @cleanace/contracts test    # forge suite
 ```
+
+### Dependency notes
+
+- **`@wagmi/core` pinned to `2.22.1`** in `apps/web/package.json` — `wagmi@2.19.5` bundles `@wagmi/core@2.22.1` internally; the default `^3.6.4` range pulls a mismatched version that breaks the `CreateConnectorFn` type and causes `injected()` connector errors. The pin keeps both in sync.
 
 ---
 
@@ -194,10 +235,10 @@ pnpm --filter @cleanace/contracts test    # forge suite
 | Route | Purpose |
 |-------|---------|
 | `/` | Problem, pilot, 12-point depth, demo path |
-| `/issuer` | Launch → ISSUED → on-chain mint + explorer links |
-| `/marketplace` | Assets + offers; take gated by `verify_apass` |
-| `/portfolio` | Holdings + compliance-gated transfer |
-| `/compliance` | Personas, freeze/restore, live feed, indexer status, contracts |
+| `/issuer` | Wallet-gated launch → ISSUED → on-chain mint + explorer links |
+| `/marketplace` | Assets + live offers; take gated by `verify_apass` → MetaMask signs `approve` + `takeOffer` |
+| `/portfolio` | Live `balanceOf` holdings; compliance-gated ERC-20 transfer via MetaMask |
+| `/compliance` | Persona simulation, freeze/restore with Monad txs, live audit feed, indexer status, contracts |
 
 ---
 
@@ -239,11 +280,18 @@ Web (Next :3000) ──REST/WS──► API (Nest :3001)
 
 ### Roadmap (post-hackathon)
 
-1. Production Cleanverse credentials + IP allowlist + webhook HTTPS  
-2. Full SecondaryMarket escrow from web wallet (`writeContract`)  
-3. Multi-issuer org model + role-gated routes  
-4. Hardened indexer (reorgs, alerts)  
-5. SOC2-oriented audit export packs  
+1. Production Cleanverse credentials + IP allowlist + webhook HTTPS
+2. Multi-issuer org model + role-gated routes
+3. Hardened indexer (reorgs, alerts)
+4. SOC2-oriented audit export packs
+
+### Scalability notes
+
+- **Webhook over polling** — the webhook endpoint (`POST /webhooks/atoken-apply`) is already wired and HMAC-verified. In production, replace the frontend poll loop with a Cleanverse webhook push to eliminate the 12-iteration status loop entirely.
+- **Horizontal API scaling** — the NestJS API is stateless except for the in-memory `launchMeta` / `minted` maps in `ChainService`. Moving these to a Redis or Postgres-backed store (one row per `requestId`) makes the API horizontally scalable behind a load balancer with no sticky sessions.
+- **Indexer sharding** — the chain indexer runs as a singleton (`INDEXER_DISABLED=1` to turn off). For multi-chain or high-throughput deployments, extract it to a separate worker process and fan out by contract address range.
+- **Offer reads** — `activeOffers()` now fetches all offer slots in parallel (`Promise.all`). For markets with hundreds of offers, replace with a subgraph or event-log cache keyed by `OfferCreated` / `OfferTaken` events (already indexed by the indexer).
+- **DB connection** — Neon pooler (`pgbouncer=true`) handles serverless bursts. For sustained load, switch `DATABASE_URL` to a dedicated Postgres instance and remove the `pgbouncer` param.
 
 ---
 

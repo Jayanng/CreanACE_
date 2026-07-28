@@ -3,17 +3,6 @@ import { CleanverseService } from '../cleanverse/cleanverse.service';
 import { ChainService } from '../chain/chain.service';
 import { IndexerService } from '../indexer/indexer.service';
 import { monadTestnetDeployments } from '@cleanace/shared';
-import { createPublicClient, http } from 'viem';
-import { defineChain } from 'viem';
-
-const monad = defineChain({
-  id: monadTestnetDeployments.chainId,
-  name: 'Monad Testnet',
-  nativeCurrency: { name: 'MON', symbol: 'MON', decimals: 18 },
-  rpcUrls: {
-    default: { http: [process.env.MONAD_RPC_URL ?? monadTestnetDeployments.rpcUrl] },
-  },
-});
 
 @Controller()
 export class HealthController {
@@ -25,16 +14,7 @@ export class HealthController {
 
   @Get('healthz')
   async healthz() {
-    let block = 0;
-    try {
-      const client = createPublicClient({
-        chain: monad,
-        transport: http(process.env.MONAD_RPC_URL ?? monadTestnetDeployments.rpcUrl),
-      });
-      block = Number(await client.getBlockNumber());
-    } catch {
-      /* offline ok */
-    }
+    const block = await this.chain.currentBlock();
 
     return {
       code: '0000',
