@@ -5,6 +5,7 @@ import {
   getAddress,
   http,
   keccak256,
+  parseUnits,
   stringToBytes,
   toBytes,
   toHex,
@@ -71,6 +72,21 @@ export type LaunchMintMeta = {
   flowType: string;
   initialSupply?: bigint;
   custodyURI?: string;
+  /** Human USDC price per whole token (6dp A-Token), e.g. "1.05" → pricePerUnit 1.05e18 */
+  listPriceUsdc?: string;
+  /** Human whole-token amount to list, e.g. "100000" */
+  listAmount?: string;
+  /** Default true — post SecondaryMarket.createOffer after mint when we hold balance */
+  autoList?: boolean;
+};
+
+export type MarketListingResult = {
+  action: 'listed' | 'skip';
+  offerId?: number;
+  amount?: string;
+  pricePerUnit?: string;
+  txHash?: Hex;
+  reason?: string;
 };
 
 export type MintResult = {
@@ -78,7 +94,21 @@ export type MintResult = {
   token?: Address;
   txHash?: Hex;
   reason?: string;
+  listing?: MarketListingResult;
 };
+
+const ERC20_APPROVE_ABI = [
+  {
+    type: 'function',
+    name: 'approve',
+    stateMutability: 'nonpayable',
+    inputs: [
+      { name: 'spender', type: 'address' },
+      { name: 'amount', type: 'uint256' },
+    ],
+    outputs: [{ name: '', type: 'bool' }],
+  },
+] as const;
 
 export type MintInput = {
   requestId: string;
@@ -605,8 +635,13 @@ export class ChainService implements OnModuleInit {
       /^0x[0-9a-fA-F]{40}$/.test(liveAddr) &&
       !liveAddr.toLowerCase().startsWith('0xatok');
 
-    // Live Cleanverse-deployed token → bind; mock / synthetic → create
-    if (mode === 'live' && looksLikeRealEvm) {
+    // When auto-listing is on (default), prefer createFromApply so the bridge
+    // holds inventory and can post SecondaryMarket offers. Pure live bind
+    // leaves supply on Cleanverse custody with zero balance to list.
+    const wantList = meta?.autoList !== false;
+
+    // Live Cleanverse-deployed token → bind only when not auto-listing
+    if (mode === 'live' && looksLikeRealEvm && !wantList) {
       try {
         const hash = await this.walletClient.writeContract({
           address: this.addresses.ATokenFactory as Address,
@@ -619,7 +654,11 @@ export class ChainService implements OnModuleInit {
         await this.publicClient.waitForTransactionReceipt({ hash });
         await this.recordMint(input.requestId, liveAddr as Address, hash);
         this.log.log(`bindFromApply ${input.requestId} → ${liveAddr} tx=${hash}`);
-        return { action: 'bind', token: liveAddr as Address, txHash: hash };
+        const listing = await this.listOnMarket({
+          requestId: input.requestId,
+          token: liveAddr as Address,
+        });
+        return { action: 'bind', token: liveAddr as Address, txHash: hash, listing };
       } catch (e) {
         return this.recoverOrSkip(input.requestId, requestId32, e, 'bindFromApply');
       }
@@ -651,7 +690,8 @@ export class ChainService implements OnModuleInit {
       this.log.log(
         `createFromApply ${input.requestId} → ${token} tx=${hash} block=${receipt.blockNumber}`,
       );
-      return { action: 'create', token, txHash: hash };
+      const listing = await this.listOnMarket({ requestId: input.requestId, token });
+      return { action: 'create', token, txHash: hash, listing };
     } catch (e) {
       return this.recoverOrSkip(input.requestId, requestId32, e, 'createFromApply');
     }
@@ -733,6 +773,136 @@ export class ChainService implements OnModuleInit {
       this.log.warn(
         `aTokenApply persist failed for ${requestId} (chain token=${token}): ${(e as Error).message}`,
       );
+    }
+  }
+
+  /**
+   * After mint/bind: list inventory on SecondaryMarket so Marketplace open
+   * offers includes every newly issued token. Uses the bridge signer (holds
+   * createFromApply supply). Skips when autoList is false or balance is 0
+   * (typical live bindFromApply without custody).
+   *
+   * pricePerUnit = human USDC * 1e18 (see SecondaryMarket.takeOffer: paid =
+   * amount * pricePerUnit / 1e18 with amount in token raw units 1e6).
+   */
+  async listOnMarket(input: {
+    requestId: string;
+    token: Address;
+  }): Promise<MarketListingResult> {
+    if (!this.enabled || !this.walletClient || !this.account || !this.publicClient) {
+      return { action: 'skip', reason: 'chain_disabled' };
+    }
+
+    const meta = this.launchMeta.get(input.requestId);
+    if (meta?.autoList === false) {
+      return { action: 'skip', reason: 'auto_list_disabled' };
+    }
+
+    const priceHuman = (meta?.listPriceUsdc ?? '1.05').trim() || '1.05';
+    const amountHuman = (meta?.listAmount ?? '100000').trim() || '100000';
+    let pricePerUnit: bigint;
+    let wantAmount: bigint;
+    try {
+      pricePerUnit = parseUnits(priceHuman, 18);
+      wantAmount = parseUnits(amountHuman, 6);
+    } catch {
+      return { action: 'skip', reason: `invalid_price_or_amount (${priceHuman}/${amountHuman})` };
+    }
+    if (pricePerUnit <= 0n || wantAmount <= 0n) {
+      return { action: 'skip', reason: 'price_or_amount_must_be_positive' };
+    }
+
+    const me = this.account.address;
+    const bal = await this.balanceOf(input.token, me);
+    if (bal <= 0n) {
+      return {
+        action: 'skip',
+        reason:
+          'no_token_balance_on_bridge — live bind does not mint inventory to the server; only createFromApply path auto-lists',
+      };
+    }
+    const amount = bal < wantAmount ? bal : wantAmount;
+
+    try {
+      await this.ensureIssuerEligible();
+      // Market is the `to` of the deposit transfer — bind a high-tier A-Pass so
+      // CompliantRWAToken._update does not block SecondaryMarket as recipient.
+      const market = this.addresses.SecondaryMarket as Address;
+      await this.bindAPass({
+        wallet: market,
+        cvRecordId: 'CV_SECONDARY_MARKET',
+        tier: 99,
+        subTier: 99,
+        expirationTime: 1893456000,
+        status: 1,
+        countries: ['US', 'SG', 'DE', 'GB', 'JP'],
+      });
+
+      const approveHash = await this.walletClient.writeContract({
+        address: input.token,
+        abi: ERC20_APPROVE_ABI,
+        functionName: 'approve',
+        args: [market, amount],
+        account: this.account,
+        chain: monadTestnet,
+      });
+      await this.publicClient.waitForTransactionReceipt({ hash: approveHash });
+
+      const quote = this.addresses.MockUSDC as Address;
+      const { request } = await this.publicClient.simulateContract({
+        address: market,
+        abi: SecondaryMarketAbi,
+        functionName: 'createOffer',
+        args: [input.token, amount, pricePerUnit, quote],
+        account: this.account,
+      });
+      const hash = await this.walletClient.writeContract(request);
+      await this.publicClient.waitForTransactionReceipt({ hash });
+
+      // nextOfferId was incremented after create — last id is next-1
+      const next = (await this.publicClient.readContract({
+        address: market,
+        abi: SecondaryMarketAbi,
+        functionName: 'nextOfferId',
+      })) as bigint;
+      const offerId = Number(next) - 1;
+
+      try {
+        await this.prisma.offer.upsert({
+          where: { offerId },
+          create: {
+            offerId,
+            tokenAddr: input.token,
+            seller: me,
+            amount: amount.toString(),
+            pricePerUnit: pricePerUnit.toString(),
+            quote: 'USDC',
+            active: true,
+          },
+          update: {
+            active: true,
+            amount: amount.toString(),
+            pricePerUnit: pricePerUnit.toString(),
+          },
+        });
+      } catch {
+        /* DB optional */
+      }
+
+      this.log.log(
+        `auto-list ${input.requestId} → offer #${offerId} token=${input.token} amount=${amount} price=${pricePerUnit} tx=${hash}`,
+      );
+      return {
+        action: 'listed',
+        offerId,
+        amount: amount.toString(),
+        pricePerUnit: pricePerUnit.toString(),
+        txHash: hash,
+      };
+    } catch (e) {
+      const msg = (e as Error).message ?? String(e);
+      this.log.warn(`listOnMarket failed for ${input.requestId}: ${msg}`);
+      return { action: 'skip', reason: msg };
     }
   }
 }

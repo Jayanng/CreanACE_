@@ -8,6 +8,7 @@ import { useAccount, useWriteContract } from 'wagmi';
 import { parseUnits } from 'viem';
 import { toast } from 'sonner';
 import { endpoints } from '@/lib/api';
+import { MONAD_TESTNET_ID } from '@/lib/wagmi';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { ATokenBadge } from '@/components/ui/atoken-badge';
@@ -63,7 +64,7 @@ const MARKET_TAKE_ABI = [
 ] as const;
 
 function MarketplaceInner() {
-  const { address } = useAccount();
+  const { address, chainId } = useAccount();
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Asset | null>(null);
   const [amount, setAmount] = useState('100');
@@ -115,6 +116,30 @@ function MarketplaceInner() {
     );
   }, [selected, offers.data]);
 
+  /** Open offers that aren't already represented as an ISSUED asset card (demo listings). */
+  const orphanOffers = useMemo(() => {
+    const issued = new Set(
+      (assets.data ?? [])
+        .map((a) => a.atokenAddress?.toLowerCase())
+        .filter(Boolean) as string[],
+    );
+    return (offers.data ?? []).filter(
+      (o) => o.active && !issued.has(o.tokenAddr.toLowerCase()),
+    );
+  }, [assets.data, offers.data]);
+
+  function selectOffer(o: Offer) {
+    // Treat offer as the selected tradeable asset so take() has a concrete offerId.
+    setSelected({
+      requestId: `offer-${o.offerId}`,
+      tokenName: `Offer #${o.offerId}`,
+      tokenSymbol: 'CVA',
+      applyStatus: 'ISSUED',
+      atokenAddress: o.tokenAddr,
+      chain: 'monad-testnet',
+    });
+  }
+
   // Apply URL filters to the asset list (additive — raw query untouched)
   const filteredAssets = useMemo(() => {
     let list = assets.data ?? [];
@@ -145,10 +170,23 @@ function MarketplaceInner() {
     mutationFn: async () => {
       if (!selected?.atokenAddress) throw new Error('No asset selected');
       if (!address) throw new Error('Connect your wallet to trade');
+      if (chainId !== MONAD_TESTNET_ID) {
+        throw new Error(
+          `Wrong network (chainId ${chainId ?? 'unknown'}). Switch MetaMask to Monad Testnet (${MONAD_TESTNET_ID}) — use the banner “Switch to Monad”.`,
+        );
+      }
+      if (!matchingOffer) {
+        throw new Error(
+          'No active market offer for this token. Select a row under “Open offers” — newly issued tokens have no listing until someone posts an offer.',
+        );
+      }
+      if (matchingOffer.offerId == null || matchingOffer.pricePerUnit == null) {
+        throw new Error('Offer is missing offerId or price — cannot build the trade.');
+      }
 
       // Step 1: API pre-check (verify_apass) — returns contract addresses if eligible
       const r = await endpoints.takeOffer({
-        offerId: matchingOffer?.offerId,
+        offerId: matchingOffer.offerId,
         buyer: address,
         amount,
         chain: 'monad-testnet',
@@ -159,24 +197,41 @@ function MarketplaceInner() {
       }
       const meta = r.data as {
         eligible: boolean;
-        offerId: number;
+        offerId?: number;
         tokenAddr: string;
         amount: string;
-        secondaryMarket: string;
-        mockUsdc: string;
+        pricePerUnit?: string;
+        secondaryMarket?: string;
+        mockUsdc?: string;
         verdict: { code: number };
       };
 
-      const tokenAmt = parseUnits(amount, 6);
-      // Cost = amount * pricePerUnit / 1e18 (pricePerUnit is scaled 1e18)
-      const price = matchingOffer ? BigInt(matchingOffer.pricePerUnit) : 1_050_000_000_000_000n;
-      const cost = (tokenAmt * price) / 10n ** 18n;
-      // Approve with 10% buffer
-      const approveCost = (cost * 110n) / 100n;
+      const offerId = meta.offerId ?? matchingOffer.offerId;
+      if (offerId == null || Number.isNaN(Number(offerId))) {
+        throw new Error('Trade response missing offerId — cannot call takeOffer.');
+      }
+      if (!meta.secondaryMarket || !meta.mockUsdc) {
+        throw new Error('Trade response missing SecondaryMarket / MockUSDC addresses.');
+      }
 
-      // Step 2: Approve MockUSDC spend
+      const tokenAmt = parseUnits(amount, 6);
+      // pricePerUnit is 1e18-scaled quote per 1 whole token unit (6 decimals raw).
+      const priceRaw = meta.pricePerUnit ?? matchingOffer.pricePerUnit;
+      let price: bigint;
+      try {
+        price = BigInt(priceRaw);
+      } catch {
+        throw new Error(`Invalid pricePerUnit: ${String(priceRaw)}`);
+      }
+      if (price <= 0n) throw new Error('Offer price must be > 0');
+      const cost = (tokenAmt * price) / 10n ** 18n;
+      // Approve with 10% buffer (min 1 if cost rounds to 0 for tiny sizes)
+      const approveCost = cost === 0n ? 1n : (cost * 110n) / 100n;
+
+      // Step 2: Approve MockUSDC spend — force Monad so MetaMask doesn't default to Ethereum
       setStep('approving');
       const approveTx = await writeContractAsync({
+        chainId: MONAD_TESTNET_ID,
         address: meta.mockUsdc as `0x${string}`,
         abi: ERC20_APPROVE_ABI,
         functionName: 'approve',
@@ -187,10 +242,11 @@ function MarketplaceInner() {
       // Step 3: takeOffer
       setStep('taking');
       const takeTx = await writeContractAsync({
+        chainId: MONAD_TESTNET_ID,
         address: meta.secondaryMarket as `0x${string}`,
         abi: MARKET_TAKE_ABI,
         functionName: 'takeOffer',
-        args: [BigInt(meta.offerId), tokenAmt],
+        args: [BigInt(offerId), tokenAmt],
       });
 
       return { approveTx, takeTx, verdict: meta.verdict };
@@ -331,26 +387,42 @@ function MarketplaceInner() {
       )}
 
       {(offers.data ?? []).length > 0 && (
-        <Card>
+        <Card className="border-teal-200 bg-teal-50/30">
           <CardHeader>
-            <CardTitle className="text-base">Open offers</CardTitle>
+            <CardTitle className="text-base">Open offers — click to buy</CardTitle>
             <p className="text-xs text-muted-foreground">
-              Live on-chain offers from SecondaryMarket contract.
+              Live SecondaryMarket listings. You need an A-Pass, MockUSDC, and Monad Testnet.
+              Newly issued tokens without a listing cannot be claimed yet.
             </p>
           </CardHeader>
           <CardContent className="space-y-2 text-sm">
-            {(offers.data ?? []).map((o) => (
-              <div
-                key={o.offerId}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
-              >
-                <TxLink address={o.tokenAddr} />
-                <span className="font-medium">
-                  {(Number(o.pricePerUnit) / 1e15).toFixed(3)} {o.quote}
-                </span>
-                <span className="text-muted-foreground">#{o.offerId}</span>
-              </div>
-            ))}
+            {(offers.data ?? []).map((o) => {
+              const selectedHere =
+                matchingOffer?.offerId === o.offerId ||
+                selected?.atokenAddress?.toLowerCase() === o.tokenAddr.toLowerCase();
+              return (
+                <button
+                  type="button"
+                  key={o.offerId}
+                  onClick={() => selectOffer(o)}
+                  className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border bg-white px-3 py-2 text-left transition hover:border-teal-300 hover:shadow-sm ${
+                    selectedHere ? 'border-teal-400 ring-2 ring-teal-100' : ''
+                  }`}
+                >
+                  <span className="font-medium text-teal-900">#{o.offerId}</span>
+                  <TxLink address={o.tokenAddr} />
+                  <span className="font-medium">
+                    {(Number(o.pricePerUnit) / 1e18).toFixed(4)} {o.quote}
+                  </span>
+                  <span className="text-xs text-muted-foreground">Buy →</span>
+                </button>
+              );
+            })}
+            {orphanOffers.length > 0 && (
+              <p className="pt-1 text-[11px] text-muted-foreground">
+                {orphanOffers.length} listing(s) are demo market tokens (not from your Issuer list).
+              </p>
+            )}
           </CardContent>
         </Card>
       )}
@@ -387,6 +459,12 @@ function MarketplaceInner() {
                 {!address && (
                   <p className="mt-2 text-xs text-amber-600">Connect your wallet to trade.</p>
                 )}
+                {!matchingOffer && (
+                  <p className="mt-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                    No open offer for this token. Close this panel and pick a listing under{' '}
+                    <strong>Open offers</strong>, or wait until a seller lists it.
+                  </p>
+                )}
                 <input
                   type="number"
                   value={amount}
@@ -396,16 +474,16 @@ function MarketplaceInner() {
                 />
                 {matchingOffer && (
                   <p className="mt-2 text-xs text-muted-foreground">
-                    Offer #{matchingOffer.offerId} @ {(Number(matchingOffer.pricePerUnit) / 1e15).toFixed(3)}{' '}
-                    {matchingOffer.quote}
+                    Offer #{matchingOffer.offerId} @{' '}
+                    {(Number(matchingOffer.pricePerUnit) / 1e18).toFixed(4)} {matchingOffer.quote}
                   </p>
                 )}
                 <Button
                   className="mt-3 w-full"
-                  disabled={!address || take.isPending}
+                  disabled={!address || take.isPending || !matchingOffer}
                   onClick={() => take.mutate()}
                 >
-                  {take.isPending ? stepLabel : 'Execute trade'}
+                  {take.isPending ? stepLabel : matchingOffer ? 'Execute trade' : 'No offer to take'}
                 </Button>
               </div>
             </div>

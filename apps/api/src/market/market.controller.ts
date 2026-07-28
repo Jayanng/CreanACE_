@@ -148,24 +148,56 @@ export class MarketController {
   ) {
     const chain = body.chain ?? 'monad-testnet';
     let tokenAddr = body.tokenAddr;
+    let offerId = body.offerId;
+    let pricePerUnit: string | undefined;
+    let quote: string | undefined;
 
-    // Resolve tokenAddr from on-chain offer if not supplied.
-    if (body.offerId != null && !tokenAddr) {
-      const chainOffers = await this.chain.activeOffers();
-      const match = chainOffers.find((o) => o.offerId === body.offerId);
-      if (match) tokenAddr = match.token;
+    const chainOffers = await this.chain.activeOffers();
+
+    // Resolve offer ↔ token so the browser always gets a concrete offerId for BigInt().
+    if (offerId != null) {
+      const match = chainOffers.find((o) => o.offerId === offerId && o.active);
+      if (match) {
+        tokenAddr = tokenAddr ?? match.token;
+        pricePerUnit = match.pricePerUnit;
+        quote = match.quote;
+      }
     }
-    if (!tokenAddr) {
+    if (tokenAddr && offerId == null) {
+      const match = chainOffers.find(
+        (o) => o.token.toLowerCase() === tokenAddr!.toLowerCase() && o.active,
+      );
+      if (match) {
+        offerId = match.offerId;
+        pricePerUnit = match.pricePerUnit;
+        quote = match.quote;
+      }
+    }
+    if (!tokenAddr && offerId != null) {
       try {
         const offer = await this.prisma.offer.findUnique({
-          where: { offerId: body.offerId },
+          where: { offerId },
         });
-        if (offer) tokenAddr = offer.tokenAddr;
-      } catch { /* ignore */ }
+        if (offer) {
+          tokenAddr = offer.tokenAddr;
+          pricePerUnit = offer.pricePerUnit;
+          quote = offer.quote;
+        }
+      } catch {
+        /* ignore */
+      }
     }
 
     if (!tokenAddr) {
       return { code: '0001', message: 'tokenAddr or offerId required', data: null };
+    }
+    if (offerId == null) {
+      return {
+        code: '0001',
+        message:
+          'No active SecondaryMarket offer for this token. Pick an Open offer (or wait for a listing).',
+        data: null,
+      };
     }
 
     // Pre-check buyer eligibility (verify_apass). On-chain SecondaryMarket.takeOffer
@@ -178,7 +210,7 @@ export class MarketController {
         tokenAddr,
         buyer: body.buyer,
         amount: body.amount,
-        offerId: body.offerId,
+        offerId,
         code: verdict.code,
         message: verdict.message,
         magickLink: verdict.magickLink,
@@ -201,9 +233,11 @@ export class MarketController {
       code: '0000',
       data: {
         eligible: true,
-        offerId: body.offerId,
+        offerId,
         tokenAddr,
         amount: body.amount,
+        pricePerUnit,
+        quote,
         chain,
         verdict,
         secondaryMarket: this.chain.addresses.SecondaryMarket,

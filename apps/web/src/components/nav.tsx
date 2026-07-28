@@ -2,25 +2,32 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useAccount, useConnect, useDisconnect } from 'wagmi';
+import { useAccount, useConnect, useDisconnect, useSwitchChain } from 'wagmi';
 import { useQuery } from '@tanstack/react-query';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { endpoints } from '@/lib/api';
+import { isAdminAddress } from '@/lib/admin';
+import { MONAD_TESTNET_ID, monadTestnet } from '@/lib/wagmi';
 
 const links = [
   { href: '/', label: 'Home' },
   { href: '/issuer', label: 'Issuer' },
   { href: '/marketplace', label: 'Marketplace' },
   { href: '/portfolio', label: 'Portfolio' },
-  { href: '/compliance', label: 'Compliance' },
-];
+  { href: '/compliance', label: 'Compliance', adminOnly: true },
+] as const;
 
 export function Nav() {
   const pathname = usePathname();
-  const { address, isConnected } = useAccount();
+  const { address, isConnected, chainId } = useAccount();
   const { connect, connectors, isPending } = useConnect();
   const { disconnect } = useDisconnect();
+  const { switchChain, isPending: switching } = useSwitchChain();
+  const admin = isAdminAddress(address);
+  const visibleLinks = links.filter((l) => !('adminOnly' in l && l.adminOnly) || admin);
+  // Wrong network is the usual reason MetaMask shows "Ethereum" for a trade.
+  const wrongNetwork = isConnected && chainId != null && chainId !== MONAD_TESTNET_ID;
 
   const health = useQuery({
     queryKey: ['nav-healthz'],
@@ -39,7 +46,7 @@ export function Nav() {
           CleanACE
         </Link>
         <nav className="hidden flex-1 items-center gap-1 md:flex">
-          {links.map((l) => (
+          {visibleLinks.map((l) => (
             <Link
               key={l.href}
               href={l.href}
@@ -75,6 +82,21 @@ export function Nav() {
 
           {isConnected ? (
             <div className="flex items-center gap-2">
+              {wrongNetwork ? (
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={switching}
+                  onClick={() => switchChain({ chainId: MONAD_TESTNET_ID })}
+                  title={`Wallet is on chain ${chainId}; CleanACE needs Monad Testnet (${MONAD_TESTNET_ID})`}
+                >
+                  {switching ? 'Switching…' : 'Switch to Monad'}
+                </Button>
+              ) : (
+                <span className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-800 sm:inline">
+                  Monad · {MONAD_TESTNET_ID}
+                </span>
+              )}
               <span className="hidden font-mono text-xs text-muted-foreground sm:inline">
                 {address?.slice(0, 6)}…{address?.slice(-4)}
               </span>
@@ -86,7 +108,10 @@ export function Nav() {
             <Button
               size="sm"
               disabled={isPending || !connectors[0]}
-              onClick={() => connectors[0] && connect({ connector: connectors[0] })}
+              onClick={() =>
+                connectors[0] &&
+                connect({ connector: connectors[0], chainId: MONAD_TESTNET_ID })
+              }
             >
               {isPending ? 'Connecting…' : 'Connect'}
             </Button>
@@ -94,9 +119,29 @@ export function Nav() {
         </div>
       </div>
 
+      {wrongNetwork && (
+        <div className="border-t border-amber-300 bg-amber-50 px-4 py-2 text-center text-xs text-amber-950">
+          Your wallet is on the wrong network (chainId {chainId}
+          {chainId === 1 ? ' · Ethereum mainnet' : ''}). CleanACE only uses{' '}
+          <strong>{monadTestnet.name}</strong> (chainId {MONAD_TESTNET_ID}).{' '}
+          <button
+            type="button"
+            className="font-semibold underline"
+            disabled={switching}
+            onClick={() => switchChain({ chainId: MONAD_TESTNET_ID })}
+          >
+            Switch now
+          </button>
+          {' · '}
+          If MetaMask has never seen Monad, add network: RPC{' '}
+          <code className="rounded bg-white/70 px-1">https://testnet-rpc.monad.xyz</code>, chainId{' '}
+          <code className="rounded bg-white/70 px-1">{MONAD_TESTNET_ID}</code>, symbol MON.
+        </div>
+      )}
+
       {/* Mobile nav */}
       <nav className="flex gap-1 overflow-x-auto border-t px-2 py-1.5 md:hidden">
-        {links.map((l) => (
+        {visibleLinks.map((l) => (
           <Link
             key={l.href}
             href={l.href}

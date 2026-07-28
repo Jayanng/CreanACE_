@@ -29,6 +29,14 @@ type MintOnchain = {
   token?: string;
   txHash?: string;
   reason?: string;
+  listing?: {
+    action?: string;
+    offerId?: number;
+    amount?: string;
+    pricePerUnit?: string;
+    txHash?: string;
+    reason?: string;
+  };
 };
 
 /**
@@ -252,6 +260,10 @@ export default function IssuerPage() {
     countries: 'US,SG',
     origin_token_address: '',
     atoken_address: '',
+    /** Marketplace list price in USDC per whole token (issuer sets at launch). */
+    list_price_usdc: '1.05',
+    /** How many whole tokens to put on SecondaryMarket open offers. */
+    list_amount: '100000',
   });
   const [wizardState, setWizardState] = useState<WizardState>({ step: 'idle' });
   const [lastMint, setLastMint] = useState<MintOnchain | null>(null);
@@ -283,7 +295,7 @@ export default function IssuerPage() {
     if (apassR.code && apassR.code !== '0000') {
       return (
         apassR.message ||
-        `A-Pass query failed (code ${apassR.code}). Generate an A-Pass in Compliance first.`
+        `A-Pass query failed (code ${apassR.code}). Click “Generate A-Pass” on this page first.`
       );
     }
     const apassBody = apassR.data as
@@ -365,8 +377,14 @@ export default function IssuerPage() {
         setLastMint(mint ?? { token: body.atokenAddress });
         clearInflight();
         setWizardState({ step: 'done', mint: mint ?? { token: body.atokenAddress } });
+        const listed =
+          mint?.listing?.action === 'listed' && mint.listing.offerId != null
+            ? ` · market offer #${mint.listing.offerId}`
+            : mint?.listing?.reason
+              ? ` · list skip: ${mint.listing.reason.slice(0, 48)}`
+              : '';
         if (mint?.txHash && txUrl(mint.txHash)) {
-          toast.success(`ISSUED + on-chain ${mint.action ?? 'mint'}`, {
+          toast.success(`ISSUED + on-chain ${mint.action ?? 'mint'}${listed}`, {
             description: mint.token,
             action: {
               label: 'Tx',
@@ -374,7 +392,7 @@ export default function IssuerPage() {
             },
           });
         } else if (mint?.token && addressUrl(mint.token)) {
-          toast.success('A-Token ISSUED on-chain', {
+          toast.success(`A-Token ISSUED on-chain${listed}`, {
             description: mint.token,
             action: {
               label: 'Token',
@@ -382,8 +400,9 @@ export default function IssuerPage() {
             },
           });
         } else {
-          toast.success('A-Token ISSUED');
+          toast.success(`A-Token ISSUED${listed}`);
         }
+        qc.invalidateQueries({ queryKey: ['market-offers'] });
         break;
       } else if (
         body.applyStatus === 'FAILED' ||
@@ -407,6 +426,7 @@ export default function IssuerPage() {
     }
     qc.invalidateQueries({ queryKey: ['atoken-mine'] });
     qc.invalidateQueries({ queryKey: ['compliance-activity'] });
+    qc.invalidateQueries({ queryKey: ['market-offers'] });
   }
 
   const launch = useMutation({
@@ -420,6 +440,20 @@ export default function IssuerPage() {
         countries: form.countries.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean),
       };
 
+      const listPrice = Number(form.list_price_usdc);
+      if (!Number.isFinite(listPrice) || listPrice <= 0) {
+        throw new Error('Set a market list price > 0 (USDC per token).');
+      }
+      const listAmt = Number(form.list_amount);
+      if (!Number.isFinite(listAmt) || listAmt <= 0) {
+        throw new Error('Set list amount > 0 (whole tokens to put on Marketplace).');
+      }
+      const marketList = {
+        list_price_usdc: String(form.list_price_usdc).trim(),
+        list_amount: String(form.list_amount).trim(),
+        auto_list: true,
+      };
+
       if (flow === 'LAUNCH') {
         const r = await endpoints.launchAToken({
           chain: CHAIN,
@@ -429,6 +463,7 @@ export default function IssuerPage() {
           admin_address: issuerAddr!,
           rule,
           icon: DEFAULT_ICON,
+          ...marketList,
         });
         return unwrapRequestId(r, 'LAUNCH');
       }
@@ -446,6 +481,7 @@ export default function IssuerPage() {
           origin_token_icon: DEFAULT_ICON,
           rule,
           icon: DEFAULT_ICON,
+          ...marketList,
         });
         return unwrapRequestId(r, 'LAUNCH_WRAPPED');
       }
@@ -706,11 +742,11 @@ export default function IssuerPage() {
 
       {open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <Card className="w-full max-w-lg">
-            <CardHeader>
+          <Card className="flex max-h-[min(90vh,720px)] w-full max-w-lg flex-col overflow-hidden">
+            <CardHeader className="shrink-0 border-b">
               <CardTitle>Issue A-Token wizard</CardTitle>
             </CardHeader>
-            <CardContent className="space-y-3">
+            <CardContent className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain py-4">
               {/* Flow selector — 4 Cooperate API issuance flows */}
               <div className="grid grid-cols-2 gap-2">
                 {FLOWS.map((f) => (
@@ -766,6 +802,36 @@ export default function IssuerPage() {
                       onChange={(e) => setForm({ ...form, countries: e.target.value })}
                     />
                   </label>
+                  <div className="rounded-xl border border-teal-200 bg-teal-50/40 p-3 space-y-2">
+                    <p className="text-xs font-medium text-teal-900">
+                      Marketplace listing (auto open offer after ISSUED)
+                    </p>
+                    <label className="block text-sm">
+                      Price (USDC per token)
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.000001"
+                        className="mt-1 w-full rounded-xl border bg-white px-3 py-2"
+                        value={form.list_price_usdc}
+                        onChange={(e) => setForm({ ...form, list_price_usdc: e.target.value })}
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      Amount to list (whole tokens)
+                      <input
+                        type="number"
+                        min="1"
+                        className="mt-1 w-full rounded-xl border bg-white px-3 py-2"
+                        value={form.list_amount}
+                        onChange={(e) => setForm({ ...form, list_amount: e.target.value })}
+                      />
+                    </label>
+                    <p className="text-[11px] text-muted-foreground">
+                      On ISSUED, the bridge lists this inventory on SecondaryMarket so it appears under
+                      Marketplace → Open offers at your price.
+                    </p>
+                  </div>
                 </>
               )}
 
@@ -822,7 +888,8 @@ export default function IssuerPage() {
                   }}
                 />
               )}
-              <div className="flex justify-end gap-2 pt-2">
+            </CardContent>
+            <div className="flex shrink-0 justify-end gap-2 border-t bg-white px-6 py-3">
                 <Button
                   variant="outline"
                   onClick={() => setOpen(false)}
@@ -854,8 +921,7 @@ export default function IssuerPage() {
                         ? 'Sign & register'
                         : 'Submit to Cleanverse'}
                 </Button>
-              </div>
-            </CardContent>
+            </div>
           </Card>
         </div>
       )}

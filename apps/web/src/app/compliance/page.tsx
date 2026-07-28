@@ -2,8 +2,10 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
+import { useAccount } from 'wagmi';
 import { toast } from 'sonner';
 import { endpoints } from '@/lib/api';
+import { isAdminAddress, adminAddresses } from '@/lib/admin';
 import { addressUrl, extractOnchainLinks, MONAD_CONTRACTS, MONAD_EXPLORER, txUrl } from '@/lib/explorer';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -58,6 +60,8 @@ type OnchainUpdate = {
 const DEMO_ATOKEN = process.env.NEXT_PUBLIC_DEMO_ATOKEN ?? '0xATOKREALESTATE010000000000000000000001';
 
 export default function CompliancePage() {
+  const { address, isConnected } = useAccount();
+  const isAdmin = isAdminAddress(address);
   const qc = useQueryClient();
   const [persona, setPersona] = useState<(typeof PERSONAS)[number]>(PERSONAS[0]);
   const [result, setResult] = useState<{
@@ -77,6 +81,7 @@ export default function CompliancePage() {
     queryKey: ['healthz'],
     queryFn: () => endpoints.healthz(),
     refetchInterval: 10_000,
+    enabled: isAdmin,
   });
 
   const activity = useQuery({
@@ -93,6 +98,7 @@ export default function CompliancePage() {
       );
     },
     refetchInterval: 4_000,
+    enabled: isAdmin,
   });
 
   useEffect(() => {
@@ -235,11 +241,49 @@ export default function CompliancePage() {
   const indexerOn = healthData?.indexer?.enabled;
   const idxBlock = healthData?.indexer?.lastProcessedBlock;
 
+  // Admin-only: issuers/investors use Issuer · Marketplace · Portfolio.
+  if (!isConnected || !isAdmin) {
+    const allow = adminAddresses();
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          title="Compliance Console"
+          description="Admin-only ops console (freeze, simulate, audit). Not part of the issuer/investor product path."
+        />
+        <Card className="border-amber-300 bg-amber-50/50">
+          <CardContent className="space-y-3 p-6 text-sm">
+            <p className="font-medium text-amber-950">
+              {!isConnected
+                ? 'Connect the admin wallet to open Compliance.'
+                : 'This wallet is not authorized for Compliance.'}
+            </p>
+            <p className="text-amber-900/80">
+              Allowed admin
+              {allow.length > 1 ? 's' : ''}:{' '}
+              <code className="rounded bg-white/80 px-1.5 py-0.5 text-xs">
+                {allow.join(', ')}
+              </code>
+            </p>
+            {isConnected && address && (
+              <p className="font-mono text-xs text-muted-foreground">
+                Connected: {address}
+              </p>
+            )}
+            <p className="text-xs text-muted-foreground">
+              Issuers → <strong>Issuer</strong>. Investors → <strong>Marketplace</strong> /{' '}
+              <strong>Portfolio</strong>.
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Compliance Console"
-        description="Judge surface: persona simulation, freeze/restore with Monad txs, live audit feed."
+        description="Admin-only: persona simulation, freeze/restore with Monad txs, live audit feed."
       />
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-slate-50 px-4 py-3 text-sm">

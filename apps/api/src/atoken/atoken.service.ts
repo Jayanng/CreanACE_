@@ -117,8 +117,15 @@ export class ATokenService {
     return mint;
   }
 
-  async launch(input: LaunchATokenInput) {
-    const data = await this.cv.client.launchAToken(input);
+  async launch(
+    input: LaunchATokenInput & {
+      list_price_usdc?: string;
+      list_amount?: string;
+      auto_list?: boolean;
+    },
+  ) {
+    const { list_price_usdc, list_amount, auto_list, ...cvInput } = input;
+    const data = await this.cv.client.launchAToken(cvInput);
     this.chain.rememberLaunch({
       requestId: data.requestId,
       tokenName: input.token_name,
@@ -127,6 +134,9 @@ export class ATokenService {
       rule: input.rule,
       chain: input.chain,
       flowType: 'LAUNCH',
+      listPriceUsdc: list_price_usdc ?? '1.05',
+      listAmount: list_amount ?? '100000',
+      autoList: auto_list !== false,
     });
     await this.upsertApply(data.requestId, 'LAUNCH', input.chain, {
       tokenSymbol: input.token_symbol,
@@ -134,8 +144,15 @@ export class ATokenService {
     return data;
   }
 
-  async launchWrapped(input: LaunchWrappedATokenInput) {
-    const data = await this.cv.client.launchWrappedAToken(input);
+  async launchWrapped(
+    input: LaunchWrappedATokenInput & {
+      list_price_usdc?: string;
+      list_amount?: string;
+      auto_list?: boolean;
+    },
+  ) {
+    const { list_price_usdc, list_amount, auto_list, ...cvInput } = input;
+    const data = await this.cv.client.launchWrappedAToken(cvInput);
     this.chain.rememberLaunch({
       requestId: data.requestId,
       tokenName: input.token_name,
@@ -144,6 +161,9 @@ export class ATokenService {
       rule: input.rule,
       chain: input.chain,
       flowType: 'LAUNCH_WRAPPED',
+      listPriceUsdc: list_price_usdc ?? '1.05',
+      listAmount: list_amount ?? '100000',
+      autoList: auto_list !== false,
     });
     await this.upsertApply(data.requestId, 'LAUNCH_WRAPPED', input.chain, {
       tokenSymbol: input.token_symbol,

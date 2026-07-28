@@ -7,6 +7,7 @@ import { parseUnits } from 'viem';
 import { toast } from 'sonner';
 import Link from 'next/link';
 import { endpoints } from '@/lib/api';
+import { MONAD_TESTNET_ID } from '@/lib/wagmi';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/components/page-header';
@@ -43,7 +44,7 @@ function fmtBalance(raw: string, decimals: number) {
 }
 
 export default function PortfolioPage() {
-  const { address } = useAccount();
+  const { address, chainId } = useAccount();
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Holding | null>(null);
   const [to, setTo] = useState('');
@@ -78,6 +79,11 @@ export default function PortfolioPage() {
       if (!selected) throw new Error('Select a holding');
       if (!address) throw new Error('Connect your wallet');
       if (!to || !/^0x[0-9a-fA-F]{40}$/.test(to)) throw new Error('Enter a valid recipient address');
+      if (chainId !== MONAD_TESTNET_ID) {
+        throw new Error(
+          `Wrong network (chainId ${chainId ?? 'unknown'}). Switch MetaMask to Monad Testnet (${MONAD_TESTNET_ID}).`,
+        );
+      }
 
       // Pre-check: verify_apass for both from and to
       const r = await endpoints.transfer({
@@ -91,8 +97,9 @@ export default function PortfolioPage() {
         throw new Error((r as { message?: string }).message ?? 'Transfer blocked by compliance');
       }
 
-      // Wallet signs the actual on-chain transfer
+      // Wallet signs the actual on-chain transfer — force Monad (not Ethereum)
       const txHash = await writeContractAsync({
+        chainId: MONAD_TESTNET_ID,
         address: selected.tokenAddr as `0x${string}`,
         abi: ERC20_TRANSFER_ABI,
         functionName: 'transfer',
