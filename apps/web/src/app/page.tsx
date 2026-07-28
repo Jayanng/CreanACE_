@@ -4,6 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { APassBadge } from '@/components/ui/apass-badge';
 import { ATokenBadge } from '@/components/ui/atoken-badge';
 import { Badge } from '@/components/ui/badge';
+import { LandingFaq } from '@/components/landing-faq';
 
 const steps = [
   {
@@ -213,6 +214,17 @@ export default function LandingPage() {
             </Card>
           ))}
         </div>
+      </section>
+
+      <section className="grid items-start gap-8 lg:grid-cols-2">
+        <div className="space-y-3">
+          <h2 className="text-2xl font-semibold">Compliance, without the bolt-on</h2>
+          <p className="text-sm text-muted-foreground">
+            Expand each panel for how CleanACE wires A-Pass and A-Token on every critical path —
+            off-chain via the Cooperate API and on-chain on Monad.
+          </p>
+        </div>
+        <LandingFaq />
       </section>
 
       <section className="rounded-2xl bg-brand px-8 py-10 text-center text-white shadow-lg shadow-teal-900/10">
