@@ -23,9 +23,16 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       return;
     }
     try {
-      await this.$connect();
-      // cheap probe so we know tables exist
-      await this.$queryRaw`SELECT 1`;
+      // Neon / network can hang forever without a hard ceiling — never block API boot.
+      await Promise.race([
+        (async () => {
+          await this.$connect();
+          await this.$queryRaw`SELECT 1`;
+        })(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Prisma connect timed out after 8s')), 8_000),
+        ),
+      ]);
       this.log.log('Prisma connected to DATABASE_URL');
     } catch (e) {
       this.log.warn(
