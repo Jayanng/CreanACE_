@@ -39,6 +39,7 @@ out/
 dist/
 build/
 .vercel/
+*.tsbuildinfo
 
 # Nest / backend build
 apps/api/dist/
