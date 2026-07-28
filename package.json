@@ -7,9 +7,14 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter './apps/*' dev",
+    "dev": "pnpm --parallel --filter \"./apps/*\" dev",
     "dev:web": "pnpm --filter @cleanace/web dev",
     "dev:api": "pnpm --filter @cleanace/api dev",
+    "dev:detached": "bash scripts/start-dev.sh start",
+    "dev:detached:stop": "bash scripts/start-dev.sh stop",
+    "dev:detached:restart": "bash scripts/start-dev.sh restart",
+    "dev:detached:status": "bash scripts/start-dev.sh status",
+    "dev:detached:logs": "bash scripts/start-dev.sh logs",
     "build": "pnpm --filter './packages/*' build && pnpm --filter './apps/*' build",
     "test": "pnpm --filter @cleanace/cleanverse test && pnpm --filter @cleanace/contracts test",
     "test:e2e": "node scripts/e2e-smoke.mjs",

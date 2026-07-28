@@ -1,4 +1,38 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
+/**
+ * Default to SAME-ORIGIN (empty string → relative URL) so the browser fetches
+ * `/apass/...`/`/atoken/...`/etc. against `:3000`, and Next.js's rewrites in
+ * `next.config.ts` proxy them server-side to `http://localhost:3001`.
+ *
+ * Why same-origin matters: in GitHub Codespaces / gitpod / VS Code port
+ * forwarding / ngrok, the browser's origin is `https://xxx-3000.*` (HTTPS),
+ * NOT `http://localhost:3000`. A direct `fetch('http://localhost:3001/...')`
+ * triggers CORS + mixed-content blocks → "Failed to fetch" in the wizard.
+ *
+ * Override via `NEXT_PUBLIC_API_URL` at build time when you genuinely want to
+ * cross-origin the API (e.g. against a deployed staging API).
+ *
+ * Runtime guard: even if a root `.env` (or shell export) bakes
+ * `http://localhost:3001` into the client bundle, ignore it when the page is
+ * not on localhost — process env wins over `.env.local` in Next.js, so the
+ * empty override alone is not enough in Codespaces.
+ */
+const RAW_API_URL = process.env.NEXT_PUBLIC_API_URL ?? '';
+
+function resolveApiUrl(): string {
+  const raw = RAW_API_URL.trim();
+  if (!raw || raw === '/') return '';
+  if (typeof window !== 'undefined') {
+    const pageIsLocal =
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1';
+    const apiIsLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/i.test(
+      raw,
+    );
+    if (!pageIsLocal && apiIsLocal) return '';
+  }
+  // Avoid `//apass/...` (protocol-relative) when someone sets API_URL to `/`.
+  return raw.replace(/\/$/, '');
+}
 
 export type ApiResult<T> = {
   code: string;
@@ -11,13 +45,25 @@ export async function api<T>(
   path: string,
   init?: RequestInit,
 ): Promise<ApiResult<T>> {
-  const res = await fetch(`${API_URL}${path}`, {
+  const res = await fetch(`${resolveApiUrl()}${path}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
     },
   });
+  if (!res.ok) {
+    // Surface non-2xx before JSON parse so proxy/upstream HTML errors aren't opaque.
+    let message = `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as ApiResult<T>;
+      if (errBody?.message) return errBody;
+      message = errBody?.message || message;
+    } catch {
+      /* non-JSON body */
+    }
+    throw new Error(message);
+  }
   const json = (await res.json()) as ApiResult<T>;
   return json;
 }

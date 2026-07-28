@@ -83,7 +83,7 @@ const depthPoints = [
 
 const demoPath = [
   { step: '1', label: 'Compliance', detail: 'Simulate personas → Freeze REVO → open tx on MonadVision' },
-  { step: '2', label: 'Issuer', detail: 'Launch CADRE → wait ISSUED → mint toast with token link' },
+  { step: '2', label: 'Issuer', detail: 'Launch CADREX → wait ISSUED → mint toast with token link' },
   { step: '3', label: 'Marketplace', detail: 'Pick seed A-Token → Execute trade (verify_apass gate)' },
   { step: '4', label: 'Portfolio', detail: 'Transfer to NONE / under-tier → watch FAIL codes' },
 ];

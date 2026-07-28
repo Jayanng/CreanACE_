@@ -78,3 +78,7 @@ Thumbs.db
 *.local
 tmp/
 .temp/
+
+# Detached dev daemon state (pidfile + log + lockdir)
+logs/
+*.pid

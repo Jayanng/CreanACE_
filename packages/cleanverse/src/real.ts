@@ -51,6 +51,26 @@ function parseTier(raw: unknown): number {
   return 0;
 }
 
+/**
+ * Map app/internal chain ids onto Cooperate API chain names.
+ * Cleanverse live rejects `monad-testnet` ("chain is not supported yet") but
+ * accepts `monad`. Keep the app's internal name for on-chain / UI, normalize
+ * only at the live HTTP boundary.
+ */
+function toCooperateChain(chain: string | undefined | null): string {
+  const c = String(chain ?? '').trim();
+  if (!c) return c;
+  const lower = c.toLowerCase();
+  if (lower === 'monad-testnet' || lower === 'monad_testnet') return 'monad';
+  return c;
+}
+
+/** Shallow-copy payloads that carry a top-level `chain` field. */
+function withCooperateChain<T extends { chain?: string }>(input: T): T {
+  if (!input?.chain) return input;
+  return { ...input, chain: toCooperateChain(input.chain) };
+}
+
 function normalizeAPass(data: Record<string, unknown>, chain?: string, address?: string): APassRecord {
   const countriesRaw = data.countries ?? data.countryTags ?? [];
   const countries = Array.isArray(countriesRaw)
@@ -130,7 +150,14 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
   const adapter: CleanverseAdapter = {
     async generateAPass(input: GenerateAPassInput): Promise<GenerateAPassResult> {
-      const { allowOverride, ...body } = input;
+      const { allowOverride, ...raw } = input;
+      const body = {
+        ...raw,
+        wallet: {
+          ...raw.wallet,
+          chain: toCooperateChain(raw.wallet.chain),
+        },
+      };
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/generate_apass',
         body,
@@ -194,14 +221,21 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     },
 
     async updateStatus(input: UpdateStatusInput): Promise<UpdateStatusResult> {
-      const res = await http.postEncrypted<Record<string, unknown>>('/update_status', input);
+      const payload = {
+        ...input,
+        wallet: {
+          ...input.wallet,
+          chain: toCooperateChain(input.wallet.chain),
+        },
+      };
+      const res = await http.postEncrypted<Record<string, unknown>>('/update_status', payload);
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined };
     },
 
     async queryAPass(chain, address): Promise<APassRecord> {
       const res = await http.postPlain<Record<string, unknown>>('/query_apass', {
-        chain,
+        chain: toCooperateChain(chain),
         address,
       });
       return normalizeAPass((res.data ?? {}) as Record<string, unknown>, String(chain), address);
@@ -227,7 +261,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
       // Outer code = call success; nested data.code = verification verdict
       const res = await http.postPlain<Record<string, unknown>>(
         '/verify_apass',
-        { chain, atoken, address: userAddress },
+        { chain: toCooperateChain(chain), atoken, address: userAddress },
         false,
       );
       if (String(res.code) !== '0000') {
@@ -248,7 +282,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async queryDepositAddress(chain, address): Promise<DepositAddressResult> {
       const res = await http.postPlain<Record<string, unknown>>('/query_deposit_address', {
-        chain,
+        chain: toCooperateChain(chain),
         address,
       });
       const d = (res.data ?? {}) as Record<string, unknown>;
@@ -263,7 +297,10 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     },
 
     async launchAToken(input: LaunchATokenInput) {
-      const res = await http.postEncrypted<Record<string, unknown>>('/atoken/launch', input);
+      const res = await http.postEncrypted<Record<string, unknown>>(
+        '/atoken/launch',
+        withCooperateChain(input),
+      );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return {
         requestId: String(d.requestId ?? ''),
@@ -274,7 +311,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async registerAToken(input: RegisterATokenInput) {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/atoken/register_atoken',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return {
@@ -286,7 +323,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async launchWrappedAToken(input: LaunchWrappedATokenInput) {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/atoken/launch_wrapped_atoken',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return {
@@ -298,7 +335,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async registerWrappedAToken(input: RegisterWrappedATokenInput) {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/atoken/register_wrapped_atoken',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return {
@@ -338,7 +375,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async listMyATokens(input: ListMyATokensInput): Promise<Paginated<ATokenApplyRow>> {
       // GET with query params only — no body encryption
       const qs = new URLSearchParams();
-      if (input.chain) qs.set('chain', input.chain);
+      if (input.chain) qs.set('chain', toCooperateChain(input.chain));
       if (input.page !== undefined) qs.set('page', String(input.page));
       if (input.pageSize !== undefined) qs.set('pageSize', String(input.pageSize));
       const path = `/atoken/list_my_atokens${qs.toString() ? `?${qs}` : ''}`;
@@ -363,7 +400,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async addATokenRule(input: RuleMutationInput): Promise<TxResult> {
       const res = await http.postEncrypted<Record<string, unknown>>('/atoken/add_rule', {
-        chain: input.chain,
+        chain: toCooperateChain(input.chain),
         atoken: input.atoken,
         rule: input.rule,
       });
@@ -372,7 +409,10 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     },
 
     async queryATokenRules(chain, atoken): Promise<ComplianceRule[]> {
-      const res = await http.postPlain<unknown>('/atoken/rules', { chain, atoken });
+      const res = await http.postPlain<unknown>('/atoken/rules', {
+        chain: toCooperateChain(chain),
+        atoken,
+      });
       const data = res.data;
       if (Array.isArray(data)) return data as ComplianceRule[];
       if (data && typeof data === 'object') {
@@ -384,7 +424,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async removeATokenRule(chain, atoken, index): Promise<TxResult> {
       const res = await http.postEncrypted<Record<string, unknown>>('/atoken/remove_rule', {
-        chain,
+        chain: toCooperateChain(chain),
         atoken,
         index,
       });
@@ -394,7 +434,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async isATokenPaused(chain, atoken) {
       const res = await http.postPlain<Record<string, unknown>>('/atoken/is_paused', {
-        chain,
+        chain: toCooperateChain(chain),
         atoken,
       });
       const d = res.data as Record<string, unknown> | boolean | null;
@@ -405,7 +445,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async setATokenPaused(chain, atoken, paused) {
       const res = await http.postEncrypted<Record<string, unknown>>('/atoken/set_paused', {
-        chain,
+        chain: toCooperateChain(chain),
         atoken,
         paused,
       });
@@ -416,7 +456,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async addInstitutionalWhitelist(input: WhitelistInput): Promise<WhitelistResult> {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/atoken/add_whitelist_for_institutional',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -425,7 +465,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async removeInstitutionalWhitelist(input: WhitelistRemoveInput): Promise<WhitelistResult> {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/atoken/remove_whitelist_for_institutional',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -434,14 +474,17 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async restoreInstitutionalWhitelist(input: WhitelistRemoveInput): Promise<WhitelistResult> {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/atoken/restore_whitelist_for_institutional',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
     },
 
     async validatorGrant(input: ValidatorGrantInput): Promise<TxResult> {
-      const res = await http.postEncrypted<Record<string, unknown>>('/validator/grant', input);
+      const res = await http.postEncrypted<Record<string, unknown>>(
+        '/validator/grant',
+        withCooperateChain(input),
+      );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
     },
@@ -449,7 +492,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async validatorRegister(input: ValidatorRegisterInput): Promise<TxResult> {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/validator/register',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -457,7 +500,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async validatorIsRegistered(chain, contractAddress) {
       const res = await http.postPlain<Record<string, unknown>>('/validator/is_register', {
-        chain,
+        chain: toCooperateChain(chain),
         contractAddress,
       });
       const d = res.data as Record<string, unknown> | boolean | null;
@@ -471,7 +514,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async validatorSetRule(input: ValidatorSetRuleInput): Promise<TxResult> {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/validator/set_rule',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -480,7 +523,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async validatorAddRule(input: ValidatorAddRuleInput): Promise<TxResult> {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/validator/add_rule',
-        input,
+        withCooperateChain(input),
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -489,7 +532,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async validatorRemoveRule(chain, contractAddress, index) {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/validator/remove_rule',
-        { chain, contractAddress, index },
+        { chain: toCooperateChain(chain), contractAddress, index },
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -497,7 +540,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async validatorRules(chain, contractAddress) {
       const res = await http.postPlain<unknown>('/validator/rules', {
-        chain,
+        chain: toCooperateChain(chain),
         contractAddress,
       });
       const data = res.data;
@@ -511,7 +554,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async validatorVerify(chain, contractAddress, userAddress) {
       const res = await http.postPlain<Record<string, unknown>>('/validator/verify', {
-        chain,
+        chain: toCooperateChain(chain),
         contractAddress,
         address: userAddress,
       });
@@ -521,7 +564,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async validatorIsPaused(chain, contractAddress) {
       const res = await http.postPlain<Record<string, unknown>>('/validator/is_paused', {
-        chain,
+        chain: toCooperateChain(chain),
         contractAddress,
       });
       const d = res.data as Record<string, unknown> | boolean | null;
@@ -533,7 +576,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     async validatorSetPaused(chain, contractAddress, paused) {
       const res = await http.postEncrypted<Record<string, unknown>>(
         '/validator/set_paused',
-        { chain, contractAddress, paused },
+        { chain: toCooperateChain(chain), contractAddress, paused },
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return { txHash: d.txHash ? String(d.txHash) : undefined, success: true };
@@ -541,7 +584,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async queryDepositATokenList(chain, filter) {
       const res = await http.postPlain<unknown>('/query_deposit_atoken_list', {
-        chain,
+        chain: toCooperateChain(chain),
         ...filter,
       });
       const data = res.data;
@@ -556,7 +599,7 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
 
     async queryInstitutionWhitelist(chain, symbol) {
       const res = await http.postPlain<unknown>('/query_institution_white_list', {
-        chain,
+        chain: toCooperateChain(chain),
         symbol,
       });
       const data = res.data;
