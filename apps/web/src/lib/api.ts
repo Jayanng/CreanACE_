@@ -115,6 +115,62 @@ export const endpoints = {
     tokenAddr?: string;
   }) => api('/market/take', { method: 'POST', body: JSON.stringify(body) }),
   activity: () => api('/compliance/activity'),
+  ledgerTxs: (params?: { chain?: string; address?: string; pageSize?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.chain) q.set('chain', params.chain);
+    if (params?.address) q.set('address', params.address);
+    if (params?.pageSize) q.set('pageSize', String(params.pageSize));
+    const qs = q.toString();
+    return api<{
+      items: Array<{
+        txHash: string;
+        chain?: string;
+        from?: string;
+        to?: string;
+        amount?: string;
+        token?: string;
+        timestamp?: number;
+        type?: string;
+      }>;
+      total?: number;
+    }>(`/compliance/txs${qs ? `?${qs}` : ''}`);
+  },
+  institutionTxs: (params: {
+    institution: string;
+    user: string;
+    type?: 'deposit' | 'withdraw';
+    chain?: string;
+    symbol?: string;
+    pageSize?: number;
+  }) => {
+    const q = new URLSearchParams();
+    q.set('institution', params.institution);
+    q.set('user', params.user);
+    if (params.type) q.set('type', params.type);
+    if (params.chain) q.set('chain', params.chain);
+    if (params.symbol) q.set('symbol', params.symbol);
+    if (params.pageSize) q.set('pageSize', String(params.pageSize));
+    const qs = q.toString();
+    return api<{
+      items: Array<{
+        txs?: Array<{
+          chain?: string;
+          symbol?: string;
+          txHash?: string;
+          fromAddress?: string;
+          fromOrgName?: string;
+          toAddress?: string;
+          amount?: string;
+          feeAmount?: string;
+          type?: string;
+          blockNumber?: number;
+          blockTime?: number;
+          status?: string;
+        }>;
+      }>;
+      total?: number;
+    }>(`/compliance/institution-txs${qs ? `?${qs}` : ''}`);
+  },
   portfolio: (address?: string) =>
     api(
       `/compliance/portfolio${address ? `?address=${encodeURIComponent(address)}` : ''}`,
@@ -137,7 +193,10 @@ export const endpoints = {
     wallet: string;
     paymentMethod?: string;
   }) => api('/ramp/quote', { method: 'POST', body: JSON.stringify(body) }),
-  rampWidget: (body: { quoteToken: string }) =>
-    api('/ramp/widget', { method: 'POST', body: JSON.stringify(body) }),
+  rampWidget: (body: {
+    quoteToken: string;
+    wallet: { address: string; chain: string };
+    email?: string;
+  }) => api('/ramp/widget', { method: 'POST', body: JSON.stringify(body) }),
   rampOrder: (orderId: string) => api(`/ramp/order/${orderId}`),
 };

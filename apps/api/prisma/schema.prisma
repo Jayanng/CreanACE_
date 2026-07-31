@@ -94,3 +94,26 @@ model IndexerState {
   id                 String @id @default("singleton")
   lastProcessedBlock Int    @default(0)
 }
+
+// Persisted launch parameters keyed by requestId.
+//
+// The compliance rule + listing params must survive an API restart between
+// `launch` and issuance (webhook/poll ISSUED). Without this, a restart drops
+// the in-memory launchMeta cache and the mint falls back to a default rule —
+// minting the WRONG compliance rule for a real token. `minted` dedupe is
+// already restart-safe via the factory tokenByRequestId pre-check.
+model LaunchMeta {
+  requestId     String   @id
+  flowType      String
+  chain         String
+  tokenName     String
+  tokenSymbol   String
+  adminAddress  String
+  rule          Json
+  initialSupply String? // bigint base units as string
+  custodyURI    String?
+  listPriceUsdc String?
+  listAmount    String?
+  autoList      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+}

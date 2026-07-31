@@ -20,6 +20,7 @@ import { defineChain } from 'viem';
 import {
   ATokenFactoryAbi,
   ATokenRegistryAbi,
+  ComplianceEngineAbi,
   CompliantRWATokenAbi,
   SecondaryMarketAbi,
   monadTestnetDeployments,
@@ -363,6 +364,54 @@ export class ChainService implements OnModuleInit {
     }
   }
 
+  /**
+   * Authoritative on-chain eligibility preview for a prospective trade.
+   * Simulates `ComplianceEngine.checkTransfer(token, from→to, amount)` — the
+   * SAME gate `CompliantRWAToken._update` enforces when the buyer signs
+   * `takeOffer`. Used as a fallback when Cleanverse `verify_apass` returns
+   * code 1 ("atoken not exist") for a bridge-minted A-Token that was created
+   * via ATokenFactory (real on-chain token, but never registered with
+   * Cleanverse). `from` defaults to the SecondaryMarket escrow (the actual
+   * sender on a fill). Returns null if the chain is unreachable so callers can
+   * fall back to the Cleanverse verdict.
+   */
+  async previewTransfer(
+    token: string,
+    to: string,
+    amount: bigint,
+    from?: string,
+  ): Promise<{ ok: boolean; reason: string } | null> {
+    if (!this.publicClient) return null;
+    if (!/^0x[0-9a-fA-F]{40}$/.test(token)) return null;
+    const fromAddr = from
+      ? toChainAddress(from)
+      : (this.addresses.SecondaryMarket as Address);
+    try {
+      const { result } = await this.publicClient.simulateContract({
+        address: this.addresses.ComplianceEngine as Address,
+        abi: ComplianceEngineAbi,
+        functionName: 'checkTransfer',
+        args: [getAddress(token), fromAddr, toChainAddress(to), amount],
+        account: fromAddr,
+      });
+      const [ok, reasonHex] = result as readonly [boolean, Hex];
+      // bytes32 → trimmed ASCII (e.g. "OK", "TO_INELIGIBLE", "LOCKUP").
+      let reason = 'OK';
+      try {
+        const decoded = Buffer.from(reasonHex.slice(2), 'hex')
+          .toString('utf8')
+          .replace(/\0+$/, '');
+        if (decoded) reason = decoded;
+      } catch {
+        reason = reasonHex;
+      }
+      return { ok, reason };
+    } catch (e) {
+      this.log.warn(`previewTransfer(${token}) failed: ${(e as Error).message}`);
+      return null;
+    }
+  }
+
   rememberLaunch(meta: LaunchMintMeta) {
     // Validate the rule at the api→viem boundary so a later runMintOrBind
     // reads a canonical shape (audit D1–D3). Throws on invalid input.
@@ -371,6 +420,74 @@ export class ChainService implements OnModuleInit {
       rule: parseOnChainRule(meta.rule),
     };
     this.launchMeta.set(validated.requestId, validated);
+    // Write-through to Postgres so the rule + listing params survive an API
+    // restart between launch and issuance. Fire-and-forget: the in-memory
+    // cache covers the same-process happy path; DB is the restart-safety net.
+    void this.persistLaunchMeta(validated);
+  }
+
+  /** Upsert launch meta to Postgres (best-effort — DB optional during scaffold). */
+  private async persistLaunchMeta(meta: LaunchMintMeta): Promise<void> {
+    try {
+      const data = {
+        flowType: meta.flowType,
+        chain: meta.chain,
+        tokenName: meta.tokenName,
+        tokenSymbol: meta.tokenSymbol,
+        adminAddress: meta.adminAddress,
+        rule: meta.rule as unknown as object,
+        initialSupply: meta.initialSupply?.toString() ?? null,
+        custodyURI: meta.custodyURI ?? null,
+        listPriceUsdc: meta.listPriceUsdc ?? null,
+        listAmount: meta.listAmount ?? null,
+        autoList: meta.autoList !== false,
+      };
+      await this.prisma.launchMeta.upsert({
+        where: { requestId: meta.requestId },
+        create: { requestId: meta.requestId, ...data },
+        update: data,
+      });
+    } catch (e) {
+      this.log.warn(
+        `persistLaunchMeta failed for ${meta.requestId}: ${(e as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * Resolve launch meta for a requestId: in-memory cache first, then rehydrate
+   * from Postgres after a restart. Returns undefined if never persisted.
+   */
+  private async loadLaunchMeta(requestId: string): Promise<LaunchMintMeta | undefined> {
+    const cached = this.launchMeta.get(requestId);
+    if (cached) return cached;
+    try {
+      const row = await this.prisma.launchMeta.findUnique({ where: { requestId } });
+      if (!row) return undefined;
+      const hydrated: LaunchMintMeta = {
+        requestId: row.requestId,
+        tokenName: row.tokenName,
+        tokenSymbol: row.tokenSymbol,
+        adminAddress: row.adminAddress as Address,
+        // Re-validate on the way out of the DB (LOW-2): a stored blob could be
+        // stale/malformed; parseOnChainRule is idempotent on canonical data.
+        rule: parseOnChainRule(row.rule as unknown as ComplianceRule),
+        chain: row.chain,
+        flowType: row.flowType,
+        initialSupply: row.initialSupply ? BigInt(row.initialSupply) : undefined,
+        custodyURI: row.custodyURI ?? undefined,
+        listPriceUsdc: row.listPriceUsdc ?? undefined,
+        listAmount: row.listAmount ?? undefined,
+        autoList: row.autoList,
+      };
+      this.launchMeta.set(requestId, hydrated);
+      return hydrated;
+    } catch (e) {
+      this.log.warn(
+        `loadLaunchMeta failed for ${requestId}: ${(e as Error).message}`,
+      );
+      return undefined;
+    }
   }
 
   getMinted(requestId: string): Address | undefined {
@@ -518,11 +635,18 @@ export class ChainService implements OnModuleInit {
     if (!this.enabled || !this.account) return;
     const me = this.account.address;
     try {
+      // Probe at the TOP tier/subTier the bind grants (99/99). The registry uses
+      // strict greater-than (r.tier > minTier && r.subTier > minSubTier), so a
+      // stale weak record — e.g. an issuer-register bind of 50/1 — passes a
+      // `(0,0)` probe yet FAILS a token rule of minSubTier=1 (1 > 1 is false),
+      // blocking the bridge→market deposit as FROM_INELIGIBLE. Requiring 98/98
+      // here means only a genuine 99/99 A-Pass short-circuits; anything weaker
+      // triggers the re-bind below so the seller clears any launch rule.
       const ok = await this.publicClient!.readContract({
         address: this.addresses.ATokenRegistry as Address,
         abi: ATokenRegistryAbi,
         functionName: 'isEligible',
-        args: [me, 0, 0, '0x0000', '0x0000'],
+        args: [me, 98, 98, '0x0000', '0x0000'],
       });
       if (ok) return;
     } catch {
@@ -612,7 +736,7 @@ export class ChainService implements OnModuleInit {
       /* continue */
     }
 
-    const meta = this.launchMeta.get(input.requestId);
+    const meta = await this.loadLaunchMeta(input.requestId);
     // Defensive re-parsing at the consumption site (LOW-2): even though
     // rememberLaunch validates meta.rule on entry, an in-memory rebuild
     // after a hot restart, or a future caller that bypasses rememberLaunch,
@@ -793,7 +917,7 @@ export class ChainService implements OnModuleInit {
       return { action: 'skip', reason: 'chain_disabled' };
     }
 
-    const meta = this.launchMeta.get(input.requestId);
+    const meta = await this.loadLaunchMeta(input.requestId);
     if (meta?.autoList === false) {
       return { action: 'skip', reason: 'auto_list_disabled' };
     }

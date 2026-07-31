@@ -240,6 +240,88 @@ export class ATokenService {
     };
   }
 
+  /**
+   * Webhook-first issuance path (step 4). Parses a Cleanverse issuance
+   * callback and converges on the SAME idempotent `handleIssued` as the poll
+   * fallback (`applyStatus`). Guarded by DB status so a duplicate webhook — or
+   * a racing poll — is a no-op. Chain-layer mint cache + inflight map are the
+   * defense-in-depth backstop if the DB guard is ever bypassed by a race.
+   */
+  async onIssuanceCallback(payload: Record<string, unknown>) {
+    const str = (...keys: string[]): string | undefined => {
+      for (const k of keys) {
+        const v = payload[k];
+        if (typeof v === 'string' && v.length > 0) return v;
+      }
+      return undefined;
+    };
+
+    const requestId = str('requestId', 'request_id', 'applyId', 'apply_id');
+    if (!requestId) {
+      return { accepted: false, reason: 'missing requestId' };
+    }
+
+    const rawStatus = (
+      str('applyStatus', 'apply_status', 'status') ?? ''
+    ).toUpperCase();
+    const atokenAddress = str('atokenAddress', 'atoken_address') ?? null;
+    const tokenName = str('tokenName', 'token_name');
+    const tokenSymbol = str('tokenSymbol', 'token_symbol');
+
+    // Non-ISSUED transitions: record for the audit feed, do not mint.
+    if (rawStatus && rawStatus !== 'ISSUED') {
+      try {
+        await this.prisma.aTokenApply.update({
+          where: { requestId },
+          data: { applyStatus: rawStatus },
+        });
+      } catch {
+        /* apply row may not exist yet */
+      }
+      this.events.broadcast('compliance', {
+        kind: 'ApplyStatusChanged',
+        requestId,
+        applyStatus: rawStatus,
+        source: 'webhook',
+      });
+      return { accepted: true, requestId, status: rawStatus, minted: false };
+    }
+
+    // Idempotency guard: already ISSUED with a minted token → no-op.
+    try {
+      const existing = await this.prisma.aTokenApply.findUnique({
+        where: { requestId },
+      });
+      if (existing?.applyStatus === 'ISSUED' && existing.atokenAddress) {
+        return {
+          accepted: true,
+          requestId,
+          status: 'ISSUED',
+          minted: false,
+          deduped: true,
+          atokenAddress: existing.atokenAddress,
+        };
+      }
+    } catch {
+      /* DB optional — chain-layer cache still guards double-mint */
+    }
+
+    const onchain = await this.handleIssued({
+      requestId,
+      atokenAddress,
+      tokenName,
+      tokenSymbol,
+    });
+    return {
+      accepted: true,
+      requestId,
+      status: 'ISSUED',
+      minted: !!onchain.token,
+      atokenAddress: onchain.token ?? atokenAddress,
+      onchain,
+    };
+  }
+
   listMine(input: ListMyATokensInput) {
     return this.cv.client.listMyATokens(input);
   }

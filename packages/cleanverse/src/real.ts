@@ -623,13 +623,50 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     },
 
     async queryInstitutionTxs(input: QueryInstitutionTxsInput) {
-      const res = await http.postPlain<unknown>('/query_institution_txs', input);
+      // Service-Partner audit of deposit/withdraw flows between an institution
+      // and a user (POST /query_institution_txs). Required: institutionAddress,
+      // userAddress, type (deposit|withdraw). Chain normalized (camelCase → snake).
+      const res = await http.postPlain<unknown>('/query_institution_txs', {
+        chain: toCooperateChain(input.chain ?? 'monad-testnet'),
+        institutionAddress: input.institutionAddress,
+        userAddress: input.userAddress,
+        type: input.type,
+        ...(input.symbol ? { symbol: input.symbol } : {}),
+        ...(input.startTime ? { startTime: input.startTime } : {}),
+        ...(input.endTime ? { endTime: input.endTime } : {}),
+        page: input.page ?? 1,
+        pageSize: input.pageSize ?? 20,
+      });
+      const s = (v: unknown) => (v == null ? undefined : String(v));
+      const n = (v: unknown) =>
+        v == null || Number.isNaN(Number(v)) ? undefined : Number(v);
+      const mapTx = (t: Record<string, unknown>) => ({
+        chain: s(t.chain),
+        symbol: s(t.symbol),
+        txHash: s(t.tx_hash ?? t.txHash),
+        fromAddress: s(t.from_address ?? t.fromAddress),
+        fromOrgName: s(t.from_org_name ?? t.fromOrgName),
+        toAddress: s(t.to_address ?? t.toAddress),
+        amount: s(t.amount),
+        feeAmount: s(t.fee_amount ?? t.feeAmount),
+        type: s(t.type),
+        blockNumber: n(t.block_number ?? t.blockNumber),
+        blockTime: n(t.block_time ?? t.blockTime),
+        status: s(t.status),
+      });
       const data = res.data;
-      if (Array.isArray(data)) return { items: data as never[], total: data.length };
       if (data && typeof data === 'object') {
         const obj = data as Record<string, unknown>;
-        const list = (obj.list ?? obj.items ?? []) as unknown[];
-        return { items: list as never[], total: list.length };
+        const groups = (obj.tx_groups ?? obj.txGroups ?? obj.list ?? obj.items ?? []) as unknown[];
+        const items = groups.map((g) => {
+          const grp = (g ?? {}) as Record<string, unknown>;
+          const txs = (grp.txs ?? []) as Record<string, unknown>[];
+          return { txs: txs.map(mapTx) };
+        });
+        return {
+          items: items as never[],
+          total: n(obj.total_count ?? obj.totalCount) ?? items.length,
+        };
       }
       return { items: [] };
     },
@@ -676,21 +713,54 @@ export function createRealAdapter(config: CleanverseConfig = {}): CleanverseAdap
     },
 
     async queryRampQuote(input: RampQuoteInput): Promise<RampQuote> {
-      const res = await http.postPlain<Record<string, unknown>>('/query_ramp_quote', input);
+      // Map to the documented /query_ramp_quote body: isBuyOrSell, network,
+      // paymentMethod, and fiatAmount (BUY) / cryptoAmount (SELL). Chain is
+      // normalized (monad-testnet → monad); Cleanverse rejects camelCase chains.
+      const isBuyOrSell = input.buyOrSell;
+      const amountNum = Number(input.amount);
+      const body: Record<string, unknown> = {
+        fiatCurrency: input.fiatCurrency,
+        cryptoCurrency: input.cryptoCurrency,
+        isBuyOrSell,
+        network: toCooperateChain(input.chain),
+        paymentMethod: input.paymentMethod ?? 'credit_debit_card',
+      };
+      if (isBuyOrSell === 'BUY') body.fiatAmount = amountNum;
+      else body.cryptoAmount = amountNum;
+      const res = await http.postPlain<Record<string, unknown>>(
+        '/query_ramp_quote',
+        body,
+      );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return {
         quoteToken: String(d.quoteToken ?? ''),
         fiatAmount: d.fiatAmount !== undefined ? String(d.fiatAmount) : undefined,
         cryptoAmount: d.cryptoAmount !== undefined ? String(d.cryptoAmount) : undefined,
         expiresAt: d.expiresAt !== undefined ? Number(d.expiresAt) : undefined,
-        rate: d.rate !== undefined ? String(d.rate) : undefined,
+        rate:
+          d.conversionPrice !== undefined
+            ? String(d.conversionPrice)
+            : d.rate !== undefined
+            ? String(d.rate)
+            : undefined,
       };
     },
 
     async createRampWidgetUrl(input: CreateRampWidgetInput) {
+      // wallet.chain must match the quoted network; UAT also enforces userIp
+      // ("cannot be empty") even though the spec marks it optional.
+      const body: Record<string, unknown> = {
+        quoteToken: input.quoteToken,
+        wallet: {
+          address: input.wallet.address,
+          chain: toCooperateChain(input.wallet.chain),
+        },
+        userIp: input.userIp || '0.0.0.0',
+      };
+      if (input.email) body.email = input.email;
       const res = await http.postPlain<Record<string, unknown>>(
         '/create_ramp_widget_url',
-        input,
+        body,
       );
       const d = (res.data ?? {}) as Record<string, unknown>;
       return {

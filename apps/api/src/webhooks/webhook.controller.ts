@@ -10,9 +10,7 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import { CleanverseService } from '../cleanverse/cleanverse.service';
-import { PrismaService } from '../prisma/prisma.service';
-import { EventsGateway } from '../events/events.gateway';
-import { ChainService } from '../chain/chain.service';
+import { ATokenService } from '../atoken/atoken.service';
 
 @Controller('webhooks')
 export class WebhookController {
@@ -20,9 +18,7 @@ export class WebhookController {
 
   constructor(
     private readonly cv: CleanverseService,
-    private readonly prisma: PrismaService,
-    private readonly events: EventsGateway,
-    private readonly chain: ChainService,
+    private readonly atoken: ATokenService,
   ) {}
 
   /**
@@ -53,67 +49,17 @@ export class WebhookController {
       throw new UnauthorizedException('invalid signature');
     }
 
-    const requestId = String(body.requestId ?? '');
-    const applyStatus = String(body.applyStatus ?? '');
-    const atokenAddress = body.atokenAddress ? String(body.atokenAddress) : undefined;
-
-    try {
-      if (requestId) {
-        await this.prisma.aTokenApply.update({
-          where: { requestId },
-          data: {
-            applyStatus,
-            atokenAddress,
-            issuedAt: applyStatus === 'ISSUED' ? new Date() : undefined,
-          },
-        });
-      }
-    } catch {
-      /* DB optional */
-    }
-
-    this.events.broadcast('compliance', {
-      kind: 'ApplyStatusChanged',
-      requestId,
-      applyStatus,
-      atokenAddress,
-    });
-
-    // Fire-and-forget on-chain mint/bind so webhook returns 2xx quickly
-    if (applyStatus === 'ISSUED' && requestId) {
-      void this.chain
-        .mintOrBindOnIssued({
-          requestId,
-          atokenAddress,
-          tokenName: body.tokenName ? String(body.tokenName) : undefined,
-          tokenSymbol: body.tokenSymbol ? String(body.tokenSymbol) : undefined,
-          mode: this.cv.mode,
-        })
-        .then(async (mint) => {
-          this.events.broadcast('compliance', {
-            kind: 'ATokenMinted',
-            requestId,
-            ...mint,
-          });
-          if (mint.token) {
-            try {
-              await this.prisma.aTokenApply.update({
-                where: { requestId },
-                data: {
-                  atokenAddress: mint.token,
-                  txHash: mint.txHash,
-                  issuedAt: new Date(),
-                },
-              });
-            } catch {
-              /* ignore */
-            }
-          }
-          this.log.log(`webhook mint ${requestId}: ${mint.action} ${mint.token ?? mint.reason}`);
-        })
-        .catch((e: Error) => this.log.warn(`webhook mint error: ${e.message}`));
-    }
-
-    return { code: '0000', data: { received: true } };
+    // Converge on the SINGLE idempotent issuance funnel shared with the poll
+    // fallback (`ATokenService.applyStatus` → `handleIssued`). The service
+    // applies the DB-status idempotency guard and mints synchronously via the
+    // chain layer's own mint cache; we still return 2xx immediately because the
+    // chain layer short-circuits duplicates and shares the in-flight promise.
+    const result = await this.atoken.onIssuanceCallback(body);
+    this.log.log(
+      `webhook ${result.requestId ?? '?'}: ${result.status ?? 'n/a'} minted=${
+        'minted' in result ? result.minted : false
+      }`,
+    );
+    return { code: '0000', data: { received: true, ...result } };
   }
 }

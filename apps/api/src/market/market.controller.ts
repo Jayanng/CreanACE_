@@ -203,6 +203,29 @@ export class MarketController {
     // Pre-check buyer eligibility (verify_apass). On-chain SecondaryMarket.takeOffer
     // re-checks via ComplianceEngine when the browser wallet calls it.
     const verdict = await this.cv.client.verifyAPass(chain, tokenAddr, body.buyer);
+
+    // Fallback: bridge-minted A-Tokens (ATokenFactory.createFromApply) are real
+    // on-chain CompliantRWATokens but are NOT registered with Cleanverse, so
+    // verify_apass returns code 1 ("atoken not exist") for every buyer. In that
+    // case, consult the authoritative on-chain gate — the SAME ComplianceEngine
+    // .checkTransfer that _update enforces on takeOffer — instead of blocking.
+    let onchainPreview: { ok: boolean; reason: string } | null = null;
+    if (verdict.code === 1) {
+      const tokenAmt = (() => {
+        try {
+          return BigInt(Math.trunc(Number(body.amount) * 1e6));
+        } catch {
+          return 0n;
+        }
+      })();
+      onchainPreview = await this.chain.previewTransfer(
+        tokenAddr,
+        body.buyer,
+        tokenAmt > 0n ? tokenAmt : 1n,
+      );
+    }
+    const eligible = verdict.code === 4 || onchainPreview?.ok === true;
+
     await this.audit(
       'MarketTake',
       {
@@ -214,17 +237,31 @@ export class MarketController {
         code: verdict.code,
         message: verdict.message,
         magickLink: verdict.magickLink,
-        layer: 'api+verify_apass',
+        onchainReason: onchainPreview?.reason,
+        layer: onchainPreview
+          ? 'api+verify_apass+onchain_checkTransfer'
+          : 'api+verify_apass',
         note: 'Browser wallet calls SecondaryMarket.takeOffer; on-chain ComplianceEngine enforces final gate.',
       },
-      verdict.code === 4,
+      eligible,
     );
 
-    if (verdict.code !== 4) {
+    if (!eligible) {
+      // Prefer the on-chain reason when we consulted it (more specific than
+      // Cleanverse's generic "atoken not exist" for bridge-minted tokens).
+      const message =
+        onchainPreview && !onchainPreview.ok
+          ? `On-chain compliance blocked transfer: ${onchainPreview.reason}`
+          : verdict.message;
       return {
         code: '0002',
-        message: verdict.message,
-        data: { taken: false, verdict, reasonCode: verdict.code },
+        message,
+        data: {
+          taken: false,
+          verdict,
+          reasonCode: verdict.code,
+          onchainReason: onchainPreview?.reason,
+        },
       };
     }
 

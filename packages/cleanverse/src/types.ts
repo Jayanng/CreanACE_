@@ -370,14 +370,38 @@ export const QueryTxsInputSchema = z.object({
 });
 export type QueryTxsInput = z.infer<typeof QueryTxsInputSchema>;
 
-export const InstitutionTxGroupSchema = z.object({
+// Normalized institution↔user tx row (query_institution_txs). Cleanverse
+// returns snake_case fields; the client maps them to this camelCase shape.
+export const InstitutionTxRowSchema = z.object({
+  chain: z.string().optional(),
   symbol: z.string().optional(),
-  txs: z.array(TxRowSchema).optional(),
+  txHash: z.string().optional(),
+  fromAddress: z.string().optional(),
+  fromOrgName: z.string().optional(),
+  toAddress: z.string().optional(),
+  amount: z.string().optional(),
+  feeAmount: z.string().optional(),
+  type: z.string().optional(),
+  blockNumber: z.number().optional(),
+  blockTime: z.number().optional(),
+  status: z.string().optional(),
+});
+export type InstitutionTxRow = z.infer<typeof InstitutionTxRowSchema>;
+
+export const InstitutionTxGroupSchema = z.object({
+  txs: z.array(InstitutionTxRowSchema).optional(),
 });
 export type InstitutionTxGroup = z.infer<typeof InstitutionTxGroupSchema>;
 
 export const QueryInstitutionTxsInputSchema = z.object({
   chain: z.string().optional(),
+  // Cleanverse audits deposit/withdraw flows between an institution and a user.
+  institutionAddress: z.string(),
+  userAddress: z.string(),
+  type: z.enum(['deposit', 'withdraw']),
+  symbol: z.string().optional(),
+  startTime: z.number().optional(),
+  endTime: z.number().optional(),
   page: z.number().optional(),
   pageSize: z.number().optional(),
 });
@@ -464,6 +488,11 @@ export type RampQuote = z.infer<typeof RampQuoteSchema>;
 
 export const CreateRampWidgetInputSchema = z.object({
   quoteToken: z.string(),
+  // wallet.chain MUST equal the quoted network (RM_008) — provider binds the
+  // widget to the address that will receive/settle the crypto leg.
+  wallet: z.object({ address: z.string(), chain: z.string() }),
+  email: z.string().optional(),
+  userIp: z.string().optional(),
   // amounts are bound to quoteToken — do not re-send side/amounts on widget create
 });
 export type CreateRampWidgetInput = z.infer<typeof CreateRampWidgetInputSchema>;

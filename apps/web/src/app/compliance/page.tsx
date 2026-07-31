@@ -101,6 +101,49 @@ export default function CompliancePage() {
     enabled: isAdmin,
   });
 
+  // Live validator ledger — transactions recorded by the Cleanverse Compliance
+  // module (query_txs). This is the on-ledger source of truth, distinct from the
+  // local audit-event feed above.
+  const ledger = useQuery({
+    queryKey: ['compliance-ledger'],
+    queryFn: async () => {
+      const r = await endpoints.ledgerTxs({ chain: 'monad-testnet', pageSize: 50 });
+      return r.data?.items ?? [];
+    },
+    refetchInterval: 6_000,
+    enabled: isAdmin,
+  });
+
+  // Per-institution ledger (query_institution_txs) — Service-Partner audit of
+  // deposit/withdraw flows between an institution address and a user address.
+  const [institution, setInstitution] = useState('');
+  const [userAddr, setUserAddr] = useState('');
+  const [txType, setTxType] = useState<'deposit' | 'withdraw'>('deposit');
+  const [instQuery, setInstQuery] = useState<{
+    institution: string;
+    user: string;
+    type: 'deposit' | 'withdraw';
+  } | null>(null);
+  const institutionTxs = useQuery({
+    queryKey: ['compliance-institution-txs', instQuery],
+    queryFn: async () => {
+      const r = await endpoints.institutionTxs({
+        chain: 'monad-testnet',
+        institution: instQuery!.institution,
+        user: instQuery!.user,
+        type: instQuery!.type,
+        pageSize: 50,
+      });
+      return {
+        items: r.data?.items ?? [],
+        total: r.data?.total,
+        message: (r as { message?: string }).message,
+      };
+    },
+    refetchInterval: 12_000,
+    enabled: isAdmin && !!instQuery,
+  });
+
   useEffect(() => {
     if (!activity.data?.length) return;
     const rows: FeedRow[] = activity.data.slice(0, 30).map((ev) => {
@@ -362,6 +405,220 @@ export default function CompliancePage() {
                   </div>
                 </div>
               ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <div className="flex items-center justify-between">
+                <CardTitle>Validator Ledger (live)</CardTitle>
+                <Badge className={ledger.isFetching ? 'bg-emerald-50 text-emerald-900' : 'bg-white'}>
+                  Cleanverse query_txs · {ledger.data?.length ?? 0} · 6s
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                On-ledger transactions from the Cleanverse Compliance module — the
+                validator&apos;s source of truth. Download a per-tx Travel Rule report.
+              </p>
+            </CardHeader>
+            <CardContent className="max-h-[360px] space-y-2 overflow-y-auto">
+              {!ledger.data?.length ? (
+                <p className="text-xs text-muted-foreground">
+                  {ledger.isLoading
+                    ? 'Loading validator ledger…'
+                    : 'No ledger transactions yet — run a transfer or trade to populate.'}
+                </p>
+              ) : (
+                ledger.data.map((tx) => (
+                  <div
+                    key={tx.txHash}
+                    className="flex items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        {tx.type && <span className="font-medium">{tx.type}</span>}
+                        <TxLink hash={tx.txHash} />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-muted-foreground">
+                        {tx.from && (
+                          <span className="inline-flex items-center gap-1">
+                            from <TxLink address={tx.from} />
+                          </span>
+                        )}
+                        {tx.to && (
+                          <span className="inline-flex items-center gap-1">
+                            to <TxLink address={tx.to} />
+                          </span>
+                        )}
+                        {tx.amount && <span>amt {tx.amount}</span>}
+                        {tx.timestamp && (
+                          <span>{new Date(tx.timestamp * 1000).toLocaleTimeString()}</span>
+                        )}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="shrink-0 text-xs"
+                      onClick={async () => {
+                        const r = await endpoints.travelRule({
+                          chain: tx.chain || 'monad-testnet',
+                          txHash: tx.txHash,
+                        });
+                        const d = r.data as { fileName?: string; downloadUrl?: string };
+                        if (d?.downloadUrl) window.open(d.downloadUrl, '_blank');
+                        toast.success(`Travel Rule: ${d?.fileName ?? tx.txHash}`);
+                      }}
+                    >
+                      Travel Rule
+                    </Button>
+                  </div>
+                ))
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <div className="flex items-center justify-between">
+                <CardTitle>Institutional Ledger (live)</CardTitle>
+                <Badge
+                  className={
+                    institutionTxs.isFetching
+                      ? 'bg-emerald-50 text-emerald-900'
+                      : 'bg-white'
+                  }
+                >
+                  Cleanverse query_institution_txs
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Service-Partner audit of deposit/withdraw flows between an
+                institution address and a user address. A deposit typically shows
+                a transfer + mint; a withdraw shows a burn.
+              </p>
+              <form
+                className="mt-2 space-y-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (institution.trim() && userAddr.trim()) {
+                    setInstQuery({
+                      institution: institution.trim(),
+                      user: userAddr.trim(),
+                      type: txType,
+                    });
+                  }
+                }}
+              >
+                <input
+                  value={institution}
+                  onChange={(e) => setInstitution(e.target.value)}
+                  placeholder="0x institution address"
+                  className="w-full rounded-xl border bg-white px-3 py-2 font-mono text-xs"
+                />
+                <input
+                  value={userAddr}
+                  onChange={(e) => setUserAddr(e.target.value)}
+                  placeholder="0x user address"
+                  className="w-full rounded-xl border bg-white px-3 py-2 font-mono text-xs"
+                />
+                <div className="flex gap-2">
+                  <select
+                    value={txType}
+                    onChange={(e) =>
+                      setTxType(e.target.value === 'withdraw' ? 'withdraw' : 'deposit')
+                    }
+                    className="rounded-xl border bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="deposit">deposit</option>
+                    <option value="withdraw">withdraw</option>
+                  </select>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    className="flex-1"
+                    disabled={!institution.trim() || !userAddr.trim()}
+                  >
+                    Query institutional ledger
+                  </Button>
+                </div>
+              </form>
+            </CardHeader>
+            <CardContent className="max-h-[360px] space-y-3 overflow-y-auto">
+              {!instQuery ? (
+                <p className="text-xs text-muted-foreground">
+                  Enter an institution + user address and a type, then query to
+                  load the audited deposit/withdraw ledger.
+                </p>
+              ) : institutionTxs.isLoading ? (
+                <p className="text-xs text-muted-foreground">
+                  Loading institutional ledger…
+                </p>
+              ) : !institutionTxs.data?.items.length ? (
+                <p className="text-xs text-muted-foreground">
+                  {institutionTxs.data?.message
+                    ? `No groups — ${institutionTxs.data.message}`
+                    : 'No transactions for this institution/user pair yet.'}
+                </p>
+              ) : (
+                institutionTxs.data.items.map((group, gi) => (
+                  <div key={gi} className="rounded-xl border">
+                    <div className="flex items-center justify-between border-b bg-slate-50 px-3 py-1.5 text-xs">
+                      <span className="font-medium">
+                        {instQuery.type} group #{gi + 1}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {group.txs?.length ?? 0} tx
+                      </span>
+                    </div>
+                    <div className="space-y-1 p-2">
+                      {(group.txs ?? []).map((tx, ti) => (
+                        <div
+                          key={(tx.txHash ?? 'tx') + ti}
+                          className="flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-lg px-2 py-1 text-xs hover:bg-slate-50"
+                        >
+                          {tx.type && <span className="font-medium">{tx.type}</span>}
+                          {tx.symbol && (
+                            <Badge className="bg-white text-[10px]">{tx.symbol}</Badge>
+                          )}
+                          {tx.txHash && <TxLink hash={tx.txHash} />}
+                          {tx.fromAddress && (
+                            <span className="inline-flex items-center gap-1 text-muted-foreground">
+                              from <TxLink address={tx.fromAddress} />
+                              {tx.fromOrgName ? ` (${tx.fromOrgName})` : ''}
+                            </span>
+                          )}
+                          {tx.toAddress && (
+                            <span className="inline-flex items-center gap-1 text-muted-foreground">
+                              to <TxLink address={tx.toAddress} />
+                            </span>
+                          )}
+                          {tx.amount && (
+                            <span className="text-muted-foreground">amt {tx.amount}</span>
+                          )}
+                          {tx.status && (
+                            <span
+                              className={
+                                tx.status === 'success'
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }
+                            >
+                              {tx.status}
+                            </span>
+                          )}
+                          {tx.blockTime && (
+                            <span className="text-muted-foreground">
+                              {new Date(tx.blockTime * 1000).toLocaleTimeString()}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
             </CardContent>
           </Card>
 

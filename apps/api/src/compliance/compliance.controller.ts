@@ -178,6 +178,68 @@ export class ComplianceController {
     };
   }
 
+  /**
+   * Live validator ledger — transactions recorded by the Cleanverse Compliance
+   * module (query_txs). Optionally filtered by address. Read-only; safe to poll.
+   */
+  @Get('txs')
+  async txs(
+    @Query('chain') chain?: string,
+    @Query('address') address?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    try {
+      const data = await this.cv.client.queryTxs({
+        chain: chain || 'monad-testnet',
+        address: address || undefined,
+        page: page ? Number(page) : undefined,
+        pageSize: pageSize ? Number(pageSize) : 50,
+      });
+      return { code: '0000', data };
+    } catch (e) {
+      return { code: '0000', data: { items: [] }, message: (e as Error).message };
+    }
+  }
+
+  /**
+   * Live institutional ledger — per-institution tx groups (query_institution_txs).
+   * Used for the compliance officer's cross-institution audit view.
+   */
+  @Get('institution-txs')
+  async institutionTxs(
+    @Query('institution') institution: string,
+    @Query('user') user: string,
+    @Query('type') type?: string,
+    @Query('chain') chain?: string,
+    @Query('symbol') symbol?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    if (!institution || !user) {
+      return {
+        code: '0001',
+        data: { items: [] },
+        message: 'institution and user addresses are required',
+      };
+    }
+    const txType = type === 'withdraw' ? 'withdraw' : 'deposit';
+    try {
+      const data = await this.cv.client.queryInstitutionTxs({
+        chain: chain || 'monad-testnet',
+        institutionAddress: institution,
+        userAddress: user,
+        type: txType,
+        symbol: symbol || undefined,
+        page: page ? Number(page) : undefined,
+        pageSize: pageSize ? Number(pageSize) : 20,
+      });
+      return { code: '0000', data };
+    } catch (e) {
+      return { code: '0000', data: { items: [] }, message: (e as Error).message };
+    }
+  }
+
   @Post('report')
   async report(@Body() body: { chain: string; txHash: string }) {
     const data = await this.cv.client.downloadTravelRule({

@@ -131,20 +131,28 @@ export default function PortfolioPage() {
       if (!address) throw new Error('Connect your wallet');
       if (role !== 'issue_member') throw new Error('Cash-out requires Issue Member role');
 
-      // Step 1: get quote (binds amount to quoteToken)
+      // Step 1: get quote (binds amount to quoteToken).
+      // The fiat provider settles the crypto leg in a supported asset+network
+      // (USDC on Base for EVM wallets) — it does not list monad-testnet or the
+      // bespoke A-Token symbol, so those are mapped to the settlement pair here.
       const quoteRes = await endpoints.rampQuote({
         buyOrSell: 'SELL',
         fiatCurrency: 'USD',
-        cryptoCurrency: cashOut.symbol,
+        cryptoCurrency: 'USDC',
         amount: cashAmount,
-        chain: 'monad-testnet',
+        chain: 'base',
         wallet: address,
       });
       const quote = quoteRes.data as { quoteToken: string };
       if (!quote.quoteToken) throw new Error('No ramp quote returned');
 
-      // Step 2: create widget URL (amounts pre-bound via quoteToken)
-      const widgetRes = await endpoints.rampWidget({ quoteToken: quote.quoteToken });
+      // Step 2: create widget URL (amounts pre-bound via quoteToken).
+      // wallet.chain must equal the quoted network (base) or Cleanverse
+      // rejects with RM_008.
+      const widgetRes = await endpoints.rampWidget({
+        quoteToken: quote.quoteToken,
+        wallet: { address, chain: 'base' },
+      });
       const widgetData = widgetRes.data as { widgetUrl?: string };
       if (!widgetData.widgetUrl) throw new Error('No widget URL returned');
 
@@ -330,11 +338,12 @@ export default function PortfolioPage() {
               {!widgetUrl ? (
                 <>
                   <p className="text-xs text-muted-foreground">
-                    Sell A-Tokens for fiat via Cleanverse Ramp. Step 1: quote (binds amount to
+                    Cash out to fiat via Cleanverse Ramp. Settles in USDC on Base (the fiat
+                    provider&apos;s supported off-ramp pair). Step 1: quote (binds amount to
                     quoteToken). Step 2: widget URL (embedded iframe, amounts pre-bound).
                   </p>
                   <label className="block text-sm">
-                    Amount ({cashOut.symbol})
+                    Amount (USDC)
                     <input
                       type="number"
                       value={cashAmount}

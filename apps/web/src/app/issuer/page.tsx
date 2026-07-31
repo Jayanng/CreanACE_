@@ -50,7 +50,11 @@ type WizardState =
   | { step: 'launching' }
   | { step: 'polling'; requestId: string }
   | { step: 'done'; mint: MintOnchain }
-  | { step: 'failed'; error: string };
+  | { step: 'failed'; error: string; magickLink?: string };
+
+/** Preflight result: a human reason plus (for verify_apass codes 1/2/3) the
+ *  upstream magickLink the issuer can follow to complete onboarding / KYC. */
+type PreflightFail = { reason: string; magickLink?: string };
 
 const DEFAULT_ICON = 'https://images.cleanverse.com/app/token_icon/USDC.svg';
 
@@ -285,18 +289,19 @@ export default function IssuerPage() {
    * themselves couldn't pass their own rule). Also enforces A-Pass presence +
    * active (status==1) for every flow.
    */
-  async function runPreflight(): Promise<string | null> {
-    if (!issuerAddr) return 'Wallet not connected.';
+  async function runPreflight(): Promise<PreflightFail | null> {
+    if (!issuerAddr) return { reason: 'Wallet not connected.' };
 
     // Common: check issuer A-Pass is bound and active.
     const apassR = await endpoints.queryAPass(CHAIN, issuerAddr);
     // Live Cooperate failures arrive as HTTP 200 with outer code !== '0000'
     // and empty `data` — surface that message before treating it as "no A-Pass".
     if (apassR.code && apassR.code !== '0000') {
-      return (
-        apassR.message ||
-        `A-Pass query failed (code ${apassR.code}). Click “Generate A-Pass” on this page first.`
-      );
+      return {
+        reason:
+          apassR.message ||
+          `A-Pass query failed (code ${apassR.code}). Click “Generate A-Pass” on this page first.`,
+      };
     }
     const apassBody = apassR.data as
       | {
@@ -310,43 +315,54 @@ export default function IssuerPage() {
       | null
       | undefined;
     if (!apassBody || typeof apassBody !== 'object' || apassBody.tier == null) {
-      return (
-        (typeof apassBody === 'object' && apassBody?.message) ||
-        apassR.message ||
-        'Issuer has no A-Pass — click “Generate A-Pass” on this page first (uses your connected wallet).'
-      );
+      return {
+        reason:
+          (typeof apassBody === 'object' && apassBody?.message) ||
+          apassR.message ||
+          'Issuer has no A-Pass — click “Generate A-Pass” on this page first (uses your connected wallet).',
+      };
     }
     if (apassBody.status === 2) {
-      return 'A-Pass is FROZEN — restore it before issuing.';
+      return { reason: 'A-Pass is FROZEN — restore it before issuing.' };
     }
 
     if (active.isRegister) {
       // REGISTER / REGISTER_WRAPPED: verify_apass on the existing atoken must be 4.
       if (!/^0x[0-9a-fA-F]{40}$/.test(form.atoken_address)) {
-        return 'Enter a valid A-Token address (0x…40-hex).';
+        return { reason: 'Enter a valid A-Token address (0x…40-hex).' };
       }
       const verdictR = await endpoints.verifyAPass({
         chain: CHAIN,
         atoken: form.atoken_address,
         address: issuerAddr,
       });
-      const verdict = verdictR.data as { code?: number; message?: string };
+      const verdict = verdictR.data as {
+        code?: number;
+        message?: string;
+        magickLink?: string;
+      };
       if (verdict.code !== 4) {
-        return (
-          verdict.message ??
-          `verify_apass code ${verdict.code} — issuer not eligible to hold ${form.atoken_address}.`
-        );
+        // Codes 1/2/3 carry a magickLink (complete onboarding / KYC upstream).
+        // Surface it so the issuer can act, not just read a dead-end error.
+        return {
+          reason:
+            verdict.message ??
+            `verify_apass code ${verdict.code} — issuer not eligible to hold ${form.atoken_address}.`,
+          magickLink: verdict.magickLink,
+        };
       }
     } else {
       // LAUNCH / LAUNCH_WRAPPED: issuer tier must be STRICTLY GREATER than min_tier.
       const issuerTier = apassBody.tier ?? 0;
       if (issuerTier <= form.min_tier) {
-        return `Issuer tier ${issuerTier} must be strictly greater than min_tier ${form.min_tier} — otherwise the issuer cannot pass their own rule.`;
+        return {
+          reason: `Issuer tier ${issuerTier} must be strictly greater than min_tier ${form.min_tier} — otherwise the issuer cannot pass their own rule.`,
+        };
       }
     }
 
     if (active.needsOrigin && !/^0x[0-9a-fA-F]{40}$/.test(form.origin_token_address)) {
-      return 'Enter a valid origin token address (0x…40-hex).';
+      return { reason: 'Enter a valid origin token address (0x…40-hex).' };
     }
     return null;
   }
@@ -532,15 +548,22 @@ export default function IssuerPage() {
    *  Bumps pollGenRef so any in-flight poll from a prior submission early-returns. */
   const submit = async () => {
     setWizardState({ step: 'preflight' });
-    let fail: string | null;
+    let fail: PreflightFail | null;
     try {
       fail = await runPreflight();
     } catch (e) {
-      fail = `Preflight failed: ${(e as Error).message}`;
+      fail = { reason: `Preflight failed: ${(e as Error).message}` };
     }
     if (fail) {
-      setWizardState({ step: 'failed', error: fail });
-      toast.error(fail);
+      setWizardState({ step: 'failed', error: fail.reason, magickLink: fail.magickLink });
+      toast.error(fail.reason, {
+        action: fail.magickLink
+          ? {
+              label: 'Complete onboarding',
+              onClick: () => window.open(fail!.magickLink!, '_blank'),
+            }
+          : undefined,
+      });
       return;
     }
     ++pollGenRef.current; // cancel any prior poll so it can't clobber our state
@@ -1045,12 +1068,22 @@ function ProgressPanel({
         </div>
       )}
       {state.step === 'failed' && (
-        <p
+        <div
           data-testid="wizard-error"
-          className="rounded-lg bg-red-50 px-2 py-1.5 text-xs text-red-700"
+          className="space-y-1 rounded-lg bg-red-50 px-2 py-1.5 text-xs text-red-700"
         >
-          {state.error}
-        </p>
+          <p>{state.error}</p>
+          {state.magickLink && (
+            <a
+              href={state.magickLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-medium text-red-800 underline underline-offset-2 hover:text-red-900"
+            >
+              Complete onboarding / KYC →
+            </a>
+          )}
+        </div>
       )}
     </div>
   );
